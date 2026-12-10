@@ -51,20 +51,28 @@ U = [  # user-space: (user, pid, stat, vsz, rss, tty, time, comm, cmdline)
     ("root", 402, "Ss+", 5940, 2048, "ttyS0", "0:00", "agetty",
      "/sbin/agetty -o -p -- \\u --keep-baud 115200,57600,38400,9600 - vt220"),
     ("root", 410, "Ss", 4612, 2560, "?", "0:00", "rsync", "/usr/bin/rsync --daemon --no-detach"),
+    # round 9: Debian 12 ships unattended-upgrades' shutdown helper as a service (waits for the shutdown signal)
+    ("root", 404, "Ssl", 109244, 21248, "?", "0:00", "unattended-upgr",
+     "/usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal"),
 ]
 P = []
 for user, pid, stat, vsz, rss, tty, t, comm, cmd in U:
     P.append({"USER": user, "PID": pid, "STAT": stat, "VSZ": vsz, "RSS": rss, "TTY": tty, "TIME": t,
               "COMMAND": cmd, "COMM": comm})
 P += K
-for pid, name in [(30211, "kworker/1:2-events"), (30544, "kworker/0:1-events"), (31012, "kworker/u4:0-events_unbound")]:
+# round 9: after five weeks up, the long-lived kernel workers that were respawned sit all over the pid range
+# (kworkers come and go; the services above kept their boot-time pids)
+for pid, name in [(431, "kworker/u5:1"), (612, "kworker/0:2H-kblockd"), (1187, "kworker/1:1H-kblockd"),
+                  (4410, "kworker/u4:2-flush-8:16"), (9873, "kworker/1:0-mm_percpu_wq"),
+                  (17266, "kworker/u4:1-ext4-rsv-conversion"), (24519, "kworker/0:0-cgroup_destroy"),
+                  (30211, "kworker/1:2-events"), (30544, "kworker/0:1-events"), (31012, "kworker/u4:0-events_unbound")]:
     P.append({"USER": "root", "PID": pid, "STAT": "I", "VSZ": 0, "RSS": 0, "TIME": "0:00",
               "COMMAND": f"[{name}]", "COMM": name})
 for p in P:
     p.setdefault("TTY", "?")
     p["CPU"] = 0.0
     p["MEM"] = round(p["RSS"] * 100 / MEM_TOTAL_KIB, 1)
-    p["START"] = BOOT if p["PID"] < 30000 else "19:02"
+    p["START"] = BOOT if p["PID"] < 1200 else ("Dec08" if p["PID"] < 20000 else ("Dec09" if p["PID"] < 30000 else "19:02"))
 P.sort(key=lambda p: p["PID"])
 out = pathlib.Path(__file__).with_name("processes.json")
 out.write_text(json.dumps({"command": {"ps": P}}, indent=1), encoding="utf-8")

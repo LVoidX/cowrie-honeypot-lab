@@ -26,4 +26,4 @@ CREATE TABLE `accounts` (
 LOCK TABLES `accounts` WRITE;
 INSERT INTO `accounts` VALUES (1,'admin','$2y$10$Q8m1eN0vYk3rTqv7cZr7reXo0b2Yg1pD4xHn6sLkW9uJvA3fT5c2e','admin'),(2,'backup_svc','$2y$10$Zp4hL9wQe2rTy6uI8oP0aeKj3hG5fD7sA1zX9cV2bN4mQ6wE8rT0y','service');
 UNLOCK TABLES;
--- Dump completed on 2026-11-30  3:12:44
+-- Dump completed on 2026-10-29 14:06:31

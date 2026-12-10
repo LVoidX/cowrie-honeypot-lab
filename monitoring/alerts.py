@@ -75,7 +75,10 @@ def muted_summary():
     for k in show:
         st["muted"].pop(k, None)
     return "🔕 while alerts were muted: " + ", ".join(f"{n} {names.get(k, k)}" for k, n in show.items())
-OWN_IPS = {"198.51.100.7", "203.0.113.20"}  # the owner's home + the hub itself
+class _Own(tuple):
+    def __contains__(self, ip):
+        return str(ip or "").startswith(tuple(self))
+OWN_IPS = _Own(("198.51.100.7", "203.0.113.20", "198.51.100.8") + tuple(f"198.18.{i}." for i in range( 0, 16)))  # the owner home, hub, school eduroam 198.18.0.0/20  # the owner's home + the hub itself
 DOWN_AFTER = 15  # failed 2-min runs (= 30 min) before "honeypot unreachable"
 try:
     r = subprocess.run(SSH + [f"events {st['since']:.6f}"], capture_output=True, text=True, timeout=60)
@@ -266,7 +269,7 @@ def clean_msg(m):
     return m or "(empty)"
 
 
-tr = [e for e in ev if e["kind"] in TRAIL_KINDS]  # own IP included on purpose: the owner wants trail/visitorlog DMs from his tests too
+tr = [e for e in ev if e["kind"] in TRAIL_KINDS and e.get("ip") not in OWN_IPS]  # 12-10: own IPs (home, hub, school) excluded - the owner asked; blind audits kept tripping it
 ev = [e for e in ev if e["kind"] not in TRAIL_KINDS]
 if tr:
     STAGE = {1: "read the readme note (step 1 of 3, /var/tmp/.notes/README)",

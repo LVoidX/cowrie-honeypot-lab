@@ -49,6 +49,10 @@ def _table(user):
         tgt = tgt.format(uid=uid)
         opt = opt.format(uidopt="" if uid == 0 else f",uid={uid},gid={uid}")
         avail = av[0] if av else size - used
+        if tgt == "/srv/backup":
+            u = _srv_usage()
+            if u:  # round 9: used blocks = what the files on it add up to (du / find / ls -lR agree with df)
+                used, avail = u[0], max(0, size - u[0] - SRV_RESERVED_K)
         out.append((src, tgt, t, size, used, avail, opt))
     return out
 
@@ -74,6 +78,17 @@ def mount_of(path: str, user=None):
     return max((r for r in rows if path == r[1] or path.startswith(r[1].rstrip("/") + "/")), key=lambda r: len(r[1]))
 
 
+SRV_RESERVED_K = 1921724676 - 1131481130 - 694000000  # ext4 root reserve of sdb1 (unchanged by usage)
+
+
+def _srv_usage():
+    try:
+        from cowrie.commands import fsview
+        return fsview.srv_usage()
+    except Exception:
+        return None
+
+
 def devno(target: str):
     if target.startswith("/run/user/"):
         return DEVNO["/run/user"]
@@ -81,6 +96,10 @@ def devno(target: str):
 
 
 def inodes(target: str, fstype: str, size_k: int):
+    if target == "/srv/backup":
+        u = _srv_usage()
+        if u:
+            return (INODES[target][0], u[1])
     if target in INODES:
         return INODES[target]
     if target.startswith("/run/user/"):

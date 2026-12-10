@@ -29,6 +29,9 @@ def arr_decode(value):
 
 
 def arr_first(value: str) -> str:
+    h = h_decode(value)
+    if h is not None:
+        return h.get("0", "")
     a = arr_decode(value)
     if a is None:
         return value
@@ -38,8 +41,91 @@ def arr_first(value: str) -> str:
 def arr_items(value):
     if value is None:
         return []
+    h = h_decode(value)
+    if h is not None:
+        return [h[k] for k in h_order(h)]
     a = arr_decode(value)
     return [value] if a is None else a
+
+
+# round 9: associative arrays (declare -A): HMARK + "key\x1dvalue" entries joined by \x1f, insertion order kept;
+# listed in bash's hash-bucket order (FNV-1 32-bit & 1023, newest first within a bucket).
+# KMARK: an array literal with [key]=value elements, resolved by the assignment (indexed or associative).
+HMARK = "\x1e\x1fH"
+KMARK = "\x1e\x1fK"
+
+
+def _kv_decode(value, mark):
+    if value is None or not value.startswith(mark):
+        return None
+    body = value[len(mark):]
+    out = {}
+    if body:
+        for ent in body.split("\x1f"):
+            k, _s, v = ent.partition("\x1d")
+            out.pop(k, None)
+            out[k] = v
+    return out
+
+
+def h_decode(value):
+    return _kv_decode(value, HMARK)
+
+
+def k_decode(value):
+    return _kv_decode(value, KMARK)
+
+
+def h_encode(d) -> str:
+    return HMARK + "\x1f".join(f"{k}\x1d{v}" for k, v in d.items())
+
+
+def k_encode(pairs) -> str:
+    return KMARK + "\x1f".join(f"{k}\x1d{v}" for k, v in pairs)
+
+
+def _fnv(s: str) -> int:
+    h = 2166136261
+    for c in s.encode("utf-8", "surrogateescape"):
+        h = (h * 16777619) & 0xFFFFFFFF
+        h ^= c
+    return h & 1023
+
+
+def h_order(d):
+    keys = list(d)
+    return sorted(keys, key=lambda k: (_fnv(k), -keys.index(k)))
+
+
+def is_assoc(shell, name) -> bool:
+    try:
+        if h_decode((getattr(shell, "environ", {}) or {}).get(name)) is not None:
+            return True
+        o = owner(shell)
+        return "A" in (((o.__dict__.get("hh_bits") or {}).get("attrs") or {}).get(name, ()))
+    except Exception:
+        return False
+
+
+def k_to_indexed(pairs: dict, shell=None, base=None):
+    items = list(base or [])
+    nxt = len(items) if base is not None else 0
+    for k, v in pairs.items():
+        if k.startswith("\x00"):
+            idx = nxt
+        else:
+            try:
+                from cowrie.shell import arithmetic
+                idx = int(arithmetic.evaluate(k, shell.get_variable if shell else (lambda n: None))) if k.strip() else 0
+            except Exception:
+                idx = 0
+        if idx < 0:
+            idx = 0
+        while len(items) <= idx:
+            items.append("")
+        items[idx] = v
+        nxt = idx + 1
+    return items
 
 
 # ------------------------------------------------------------------ owner shell / flags
@@ -147,12 +233,27 @@ def dynamic_array(shell, name):
     return None
 
 
+BASH_OWN_VARS = ("BASH BASHOPTS BASHPID BASH_ALIASES BASH_ARGC BASH_ARGV BASH_ARGV0 BASH_CMDS BASH_COMMAND "
+                 "BASH_LINENO BASH_LOADABLES_PATH BASH_SOURCE BASH_SUBSHELL BASH_VERSINFO BASH_VERSION COLUMNS "
+                 "COMP_WORDBREAKS DIRSTACK EPOCHREALTIME EPOCHSECONDS EUID FUNCNAME GROUPS HISTCMD HISTFILE "
+                 "HISTFILESIZE HISTSIZE HOSTNAME HOSTTYPE IFS LINENO LINES MACHTYPE MAILCHECK OPTERR OPTIND OSTYPE "
+                 "PIPESTATUS PPID PS1 PS2 PS4 RANDOM SECONDS SHELLOPTS SRANDOM UID").split()
+
+
 def dynamic(shell, name):
     """Variables computed from shell state; None = not handled here (fall through to shell_basics)."""
+    if name == "BASH_LOADABLES_PATH":
+        return "/usr/local/lib/bash:/usr/lib/bash:/opt/local/lib/bash:/usr/pkg/lib/bash:/opt/pkg/lib/bash:."
     if name == "PPID":
         return str(owner(shell).ppid)
     if name == "BASH_SUBSHELL":
         return str(subshell_depth(shell))
+    if name == "LINENO" and name not in getattr(shell, "hh_unset", ()):
+        # interactive bash counts every line read since login; a script/-c starts at 1
+        o = owner(shell)
+        if not getattr(o, "interactive", False):
+            return "1"
+        return str(max(getattr(getattr(o, "protocol", None), "hh_lineno", 1), 1))
     if name == "SHELLOPTS":
         return shellopts(shell)
     if name == "BASHOPTS":
@@ -455,6 +556,11 @@ def _get(bp, name, sub):
         if raw is None:
             return None, True, []
         return arr_encode(items), True, items
+    _h = h_decode(raw)
+    if _h is not None:  # round 9: ${m[key]}
+        from cowrie.shell import hh_r9
+        hv = _h.get(hh_r9._subkey(bp.context, key))
+        return hv, False, ([] if hv is None else [hv])
     try:
         idx = _arith(bp, key)
     except Exception:
@@ -565,11 +671,17 @@ async def param(bp, body: str):
         m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)([*@])", rest)
         if m:
             env = getattr(ctx, "environ", {})
-            names = sorted(k for k in env if k.startswith(m.group(1)) and re.fullmatch(r"[A-Za-z_]\w*", k))
+            gone = getattr(ctx, "hh_unset", ())
+            pool = set(k for k in env if re.fullmatch(r"[A-Za-z_]\w*", k))
+            pool |= {k for k in BASH_OWN_VARS if k not in gone}  # round 9: $BASH_VERSION & co. are listed too
+            names = sorted(k for k in pool if k.startswith(m.group(1)))
             return " ".join(names)
         m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\[([@*])\]", rest)
         if m:
             raw = _raw(bp, m.group(1))
+            _h = h_decode(raw)
+            if _h is not None:  # round 9: associative keys
+                return " ".join(h_order(_h))
             return " ".join(str(i) for i in range(len(arr_items(raw)))) if raw is not None else ""
         indirect = True
         body = rest
@@ -769,12 +881,22 @@ async def array_literal(bp, text: str) -> str:
     head = text[:eq + 1]
     inner = text[eq + 2:-1]
     items = []
+    pairs = []  # round 9: [key]=value elements
+    keyed = False
     for w in _split_elems(inner):
+        km = re.match(r"^\[([^\]]*)\](\+?)=", w)
+        if km:
+            keyed = True
+            key = await expand_word(bp, km.group(1))
+            pairs.append((key, await expand_word(bp, w[km.end():])))
+            continue
         val = await expand_word(bp, w)
-        if _quoted(w):
-            items.append(val)
-        else:
-            items.extend(val.split())
+        vals = [val] if _quoted(w) else val.split()
+        items.extend(vals)
+        pairs.extend((f"\x00{len(pairs) + i}", v) for i, v in enumerate(vals))
+    name = head.rstrip("+=")
+    if keyed or is_assoc(bp.context, name):
+        return head + k_encode(pairs)
     return head + arr_encode(items)
 
 
@@ -786,13 +908,73 @@ def is_ext_assign(piece: str) -> bool:
     return bool(m) and bool(m.group(2) or m.group(3))
 
 
+def _var_attrs(shell, name) -> str:
+    try:
+        o = owner(shell)
+        return "".join(((o.__dict__.get("hh_bits") or {}).get("attrs") or {}).get(name, ()))
+    except Exception:
+        return ""
+
+
 def split_assign(piece: str, environ: dict, shell=None):
+    """round 9: honours declare -i / -l / -u on plain assignments (n+=3, lw=ABC)."""
+    m = _EXT_ASSIGN.match(piece)
+    fl = _var_attrs(shell, m.group(1)) if (m and shell is not None) else ""
+    if fl and m.group(2) is None and not piece[m.end():].startswith((AMARK, KMARK)) and \
+            arr_decode(environ.get(m.group(1))) is None and h_decode(environ.get(m.group(1))) is None:
+        name, val = m.group(1), piece[m.end():]
+        if "i" in fl:
+            from cowrie.shell import hh_r9
+            v = hh_r9.evaluate(val or "0", shell.get_variable)
+            if m.group(3):
+                v += hh_r9.evaluate(environ.get(name) or "0", shell.get_variable)
+            return name, str(v)
+        val = (environ.get(name) or "") + val if m.group(3) else val
+        if "l" in fl:
+            val = val.lower()
+        if "u" in fl:
+            val = val.upper()
+        return name, val
+    return _split_assign_raw(piece, environ, shell)
+
+
+def _split_assign_raw(piece: str, environ: dict, shell=None):
     m = _EXT_ASSIGN.match(piece)
     if not m:
         return piece.split("=", 1)
     name, sub, plus = m.group(1), m.group(2), m.group(3)
     val = piece[m.end():]
     old = environ.get(name)
+    oh = h_decode(old)
+    kv = k_decode(val)
+    assoc = oh is not None or (shell is not None and is_assoc(shell, name))
+    if assoc:  # round 9: associative arrays
+        d = dict(oh or {})
+        if sub is None:
+            av = arr_decode(val)
+            if av is not None:  # m=(a b): word pairs, like bash 5.1+
+                if not plus:
+                    d = {}
+                for i in range(0, len(av) - 1, 2):
+                    d[av[i]] = av[i + 1]
+                return name, h_encode(d)
+            if kv is not None:
+                if not plus:
+                    d = {}
+                for k, v in kv.items():
+                    if k.startswith("\x00"):
+                        continue
+                    d[k] = (d.get(k, "") + v) if plus and k in d else v
+                return name, h_encode(d)
+            d["0"] = (d.get("0", "") + val) if plus else val
+            return name, h_encode(d)
+        from cowrie.shell import hh_r9
+        key = hh_r9._subkey(shell, sub[1:-1]) if shell is not None else sub[1:-1]
+        d[key] = (d.get(key, "") + val) if plus else val
+        return name, h_encode(d)
+    if kv is not None:
+        base = arr_items(old) if (plus and old is not None) else None
+        return name, arr_encode(k_to_indexed(kv, shell, base))
     if sub is None:
         if not plus:
             return name, val
@@ -978,6 +1160,11 @@ def job_line(job, mark, state, with_pid=False):
 
 def notify(shell):
     """Before a prompt: report finished background jobs, like bash."""
+    try:
+        from cowrie.shell import hh_r9
+        hh_r9.clear(shell)  # round 9: process substitutions of the last line are gone
+    except Exception:
+        pass
     try:
         o = owner(shell)
         jobs = o.__dict__.get("hh_jobs")
@@ -1187,6 +1374,7 @@ def hist_save(proto) -> None:
 
 def hist_keep(proto, line: bytes) -> bool:
     """HISTCONTROL=ignoreboth: no lines starting with a space, no immediate duplicates."""
+    proto.hh_lineno = getattr(proto, "hh_lineno", 0) + 1  # $LINENO of an interactive shell
     if not line or line[:1] in (b" ", b"\t"):
         return False
     h = getattr(proto, "historyLines", None) or []
@@ -1216,3 +1404,9 @@ def utf8_key(proto, keyID):
         proto._hh_u8 = b""
         return pend[:need]
     return b""
+
+
+try:  # round 9: installs the bash 5.2 arithmetic evaluator (cowrie.shell.arithmetic.evaluate) at startup
+    from cowrie.shell import hh_r9 as _hh_r9  # noqa: F401
+except Exception:
+    pass

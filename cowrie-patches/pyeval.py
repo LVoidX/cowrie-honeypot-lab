@@ -17,6 +17,7 @@ import datetime as _dt
 import hashlib
 import json
 import math
+import posixpath
 import random
 import re
 import string
@@ -287,12 +288,25 @@ class Inst:
 
 
 class StructSeq(tuple):
-    """sys.version_info, os.uname(), time.struct_time, ..."""
+    """sys.version_info, os.uname(), time.struct_time, os.stat_result ... extra = attributes that are not part of the
+    tuple (os.stat_result: float st_atime/st_mtime/st_ctime, *_ns, st_blocks, st_blksize, st_rdev)."""
+    _extra = None
 
-    def __new__(cls, name, fields, values):
+    def __new__(cls, name, fields, values, extra=None):
         o = super().__new__(cls, values)
         o._name, o._fields = name, fields
+        o._extra = extra
         return o
+
+    def __getattr__(self, name):  # host-side code (os.path.getsize ...) reads fields as attributes too
+        if name.startswith("_"):
+            raise AttributeError(name)
+        ex = self._extra
+        if ex and name in ex:
+            return ex[name]
+        if name in self._fields:
+            return self[self._fields.index(name)]
+        raise AttributeError(name)
 
     def __repr__(self):
         return f"{self._name}(" + ", ".join(f"{f}={prepr(v)}" for f, v in zip(self._fields, self)) + ")"
@@ -1277,6 +1291,9 @@ class Interp:
         if T is ast.Add and isinstance(a, (str, bytes, list, tuple)) and isinstance(b, type(a)):
             if len(a) + len(b) > MAX_STR:
                 raise mkexc("MemoryError")
+        if T is ast.Div and (isinstance(a, PathObj) or isinstance(b, PathObj)) and isinstance(a, (str, PathObj)) and isinstance(b, (str, PathObj)):
+            pa, pb = (a.p if isinstance(a, PathObj) else a), (b.p if isinstance(b, PathObj) else b)
+            return PathObj(self, posixpath.join(pa, pb))
         prims = (int, float, complex, str, bytes, bytearray, list, tuple, set, frozenset, dict, bool, type(None),
                  _dt.datetime, _dt.date, _dt.timedelta)
         if not isinstance(a, prims) or not isinstance(b, prims):
@@ -1399,6 +1416,8 @@ class Interp:
                 return v
             raise mkexc("AttributeError", f"'{o._rname}' object has no attribute '{name}'")
         if isinstance(o, StructSeq):
+            if o._extra and name in o._extra:
+                return o._extra[name]
             if name in o._fields:
                 return o[o._fields.index(name)]
             if name in TUPLE_M:
@@ -1644,6 +1663,222 @@ class StdIn:
         return 0
 
     a_encoding = "utf-8"
+
+
+def _fsp(p):
+    """os.fspath: str/bytes as they are, pathlib paths as their string."""
+    if isinstance(p, PathObj):
+        return p.p
+    if isinstance(p, bytes):
+        return p.decode("utf-8", "surrogateescape")
+    if isinstance(p, str):
+        return p
+    raise mkexc("TypeError", f"expected str, bytes or os.PathLike object, not {tname(p)}")
+
+
+def _typed(h, top):
+    """[(name, is_dir (follows links), is_link)] in one host round trip when the host offers it."""
+    if hasattr(h, "listdir_typed"):
+        return h.listdir_typed(top)
+    out = []
+    for nm in h.listdir(top):
+        full = posixpath.join(top, nm)
+        out.append((nm, h.isdir(full), h.islink(full)))
+    return out
+
+
+def _os_walk(h, top, topdown=True, followlinks=False):
+    """os.walk as a generator: the caller may prune dirs in place (topdown) like CPython. A symlink to a directory
+    is listed in dirs but only descended into with followlinks=True."""
+    try:
+        ents = _typed(h, top)
+    except PyExc:
+        return
+    dirs, files, links = [], [], set()
+    for nm, isd, isl in ents:
+        (dirs if isd else files).append(nm)
+        if isd and isl:
+            links.add(nm)
+    if topdown:
+        yield top, dirs, files
+    for d in list(dirs):
+        if followlinks or d not in links:
+            yield from _os_walk(h, posixpath.join(top, d), topdown, followlinks)
+    if not topdown:
+        yield top, dirs, files
+
+
+class DirEntry:
+    """posix.DirEntry from os.scandir()."""
+    PYTYPE = "posix.DirEntry"
+
+    def __init__(self, h, top, name, isd=None, isl=None):
+        self.h, self.a_name = h, name
+        self.a_path = name if top in (".", "") else posixpath.join(top, name)
+        self._isd, self._isl = isd, isl  # d_type from the directory read, like CPython (no extra stat)
+
+    def __repr__(self):
+        return f"<DirEntry {self.a_name!r}>"
+
+    def _t(self):
+        if self._isd is None:
+            self._isd, self._isl = self.h.isdir(self.a_path), self.h.islink(self.a_path)
+        return self._isd, self._isl
+
+    def m_is_dir(self, *, follow_symlinks=True):
+        d, l = self._t()
+        return d if follow_symlinks else (d and not l)
+
+    def m_is_file(self, *, follow_symlinks=True):
+        if follow_symlinks:
+            return self.h.isfile(self.a_path)
+        d, l = self._t()
+        return not d and not l
+
+    def m_is_symlink(self):
+        return self._t()[1]
+
+    def m_stat(self, *, follow_symlinks=True):
+        return self.h.stat(self.a_path, follow=follow_symlinks)
+
+    def m_inode(self):
+        return self.h.stat(self.a_path, follow=False)[1]
+
+    def m_is_junction(self):
+        return False
+
+    def m___fspath__(self):
+        return self.a_path
+
+
+class PathObj:
+    """pathlib.PosixPath (the parts scripts use to look at files)."""
+    PYTYPE = "PosixPath"
+
+    def __init__(self, it, *parts):
+        self.it = it
+        ps = [_fsp(x) for x in parts] or ["."]
+        p = posixpath.join(*ps) if ps else "."
+        if p != "/":
+            p = re.sub(r"/+", "/", p).rstrip("/") or "/"
+            if p.startswith("./") and len(p) > 2:
+                p = p[2:]
+        self.p = p
+
+    def __repr__(self):
+        return f"PosixPath({self.p!r})"
+
+    def __str__(self):
+        return self.p
+
+    def __eq__(self, o):
+        return isinstance(o, PathObj) and o.p == self.p
+
+    def __hash__(self):
+        return hash(("PathObj", self.p))
+
+    @property
+    def a_name(self):
+        return "" if self.p == "/" else posixpath.basename(self.p)
+
+    @property
+    def a_suffix(self):
+        n = self.a_name
+        i = n.rfind(".")
+        return n[i:] if 0 < i < len(n) - 1 else ""
+
+    @property
+    def a_stem(self):
+        n, s = self.a_name, self.a_suffix
+        return n[: len(n) - len(s)] if s else n
+
+    @property
+    def a_parent(self):
+        d = posixpath.dirname(self.p)
+        return PathObj(self.it, d or ".")
+
+    @property
+    def a_parts(self):
+        xs = [x for x in self.p.split("/") if x]
+        return tuple((["/"] if self.p.startswith("/") else []) + xs)
+
+    @property
+    def a_suffixes(self):
+        n = self.a_name.lstrip(".")
+        return ["." + x for x in n.split(".")[1:]]
+
+    def m_stat(self, *, follow_symlinks=True):
+        return self.it.host.stat(self.p, follow=follow_symlinks)
+
+    def m_lstat(self):
+        return self.it.host.stat(self.p, follow=False)
+
+    def m_exists(self, *, follow_symlinks=True):
+        return self.it.host.exists(self.p, follow=follow_symlinks)
+
+    def m_is_dir(self):
+        return self.it.host.isdir(self.p)
+
+    def m_is_file(self):
+        return self.it.host.isfile(self.p)
+
+    def m_is_symlink(self):
+        return self.it.host.islink(self.p)
+
+    def m_is_absolute(self):
+        return self.p.startswith("/")
+
+    def m_iterdir(self):
+        return iter([PathObj(self.it, self.p, x) for x in self.it.host.listdir(self.p)])
+
+    def m_read_bytes(self):
+        f = self.it.builtins["open"].fn(self.p, "rb")
+        return f.m_read()
+
+    def m_read_text(self, encoding=None, errors=None):
+        f = self.it.builtins["open"].fn(self.p, "r")
+        return f.m_read()
+
+    def m_resolve(self, strict=False):
+        return PathObj(self.it, self.it.host.realpath(posixpath.join(self.it.host.cwd, self.p)))
+
+    def m_absolute(self):
+        return PathObj(self.it, posixpath.join(self.it.host.cwd, self.p))
+
+    def m_joinpath(self, *a):
+        return PathObj(self.it, self.p, *a)
+
+    def m_with_suffix(self, suf):
+        return PathObj(self.it, self.p[: len(self.p) - len(self.a_suffix)] + suf)
+
+    def m_with_name(self, nm):
+        return PathObj(self.it, posixpath.join(posixpath.dirname(self.p), nm))
+
+    def m_open(self, mode="r", *a, **k):
+        return self.it.builtins["open"].fn(self.p, mode)
+
+    def _match(self, pat, recursive):
+        import fnmatch
+        out = []
+        for top, dirs, files in _os_walk(self.it.host, self.p, True):
+            rel = posixpath.relpath(top, self.p)
+            for nm in dirs + files:
+                r = nm if rel == "." else posixpath.join(rel, nm)
+                if (fnmatch.fnmatchcase(nm, pat) if recursive else fnmatch.fnmatchcase(r, pat)):
+                    out.append(PathObj(self.it, top, nm))
+            if not recursive and "/" not in pat and "**" not in pat:
+                break
+            if len(out) > 20000:
+                break
+        return out
+
+    def m_glob(self, pat):
+        if pat.startswith("**/"):
+            return iter(self._match(pat[3:], True))
+        return iter(self._match(pat, False))
+
+    def m_rglob(self, pat):
+        return iter(self._match(pat, True))
 
 
 class PyFile:
@@ -1997,6 +2232,8 @@ def make_builtins(it):
     def _open(path, mode="r", *a, **k):
         if isinstance(path, int):
             raise oserr(9)
+        if isinstance(path, PathObj):
+            path = path.p
         if not isinstance(path, (str, bytes)):
             raise mkexc("TypeError", f"expected str, bytes or os.PathLike object, not {tname(path)}")
         path = path.decode() if isinstance(path, bytes) else path
@@ -2151,6 +2388,9 @@ def make_builtins(it):
             return o.cls
         if isinstance(o, ExcInst):
             return o.cls
+        if isinstance(o, StructSeq) and "." in o._name:
+            mod_, _, nm_ = o._name.rpartition(".")
+            return TypeObj(nm_, None, None, mod_)
         n = tname(o)
         for k, v in B.items():
             if isinstance(v, TypeObj) and v.name == n:
@@ -2431,10 +2671,15 @@ def make_module(it, name):
         A["cpu_count"] = B("cpu_count", lambda: 2)
         A["getloadavg"] = B("getloadavg", lambda: h.loadavg())
         A["listdir"] = B("listdir", lambda p=".": h.listdir(p))
-        A["scandir"] = B("scandir", lambda p=".": iter(h.listdir(p)))
-        A["walk"] = B("walk", lambda top, *a, **k: iter(h.walk(top)))
-        A["stat"] = B("stat", lambda p, **k: h.stat(p))
-        A["lstat"] = B("lstat", lambda p: h.stat(p, follow=False))
+        A["listdir"] = B("listdir", lambda p=".": h.listdir(_fsp(p)))
+        A["scandir"] = B("scandir", lambda p=".": iter([DirEntry(h, _fsp(p), x, d, l) for x, d, l in _typed(h, _fsp(p))]))
+        A["walk"] = B("walk", lambda top, topdown=True, onerror=None, followlinks=False: _os_walk(h, _fsp(top), topdown, followlinks))
+        A["stat"] = B("stat", lambda p, *, dir_fd=None, follow_symlinks=True: h.stat(_fsp(p), follow=follow_symlinks))
+        A["lstat"] = B("lstat", lambda p, *, dir_fd=None: h.stat(_fsp(p), follow=False))
+        A["fspath"] = B("fspath", lambda p: _fsp(p))
+        A["major"] = B("major", lambda d: (d >> 8) & 0xfff)
+        A["minor"] = B("minor", lambda d: (d & 0xff) | ((d >> 12) & 0xfff00))
+        A["makedev"] = B("makedev", lambda a, b: ((a & 0xfff) << 8) | (b & 0xff) | ((b & 0xfff00) << 12))
         A["access"] = B("access", lambda p, m: h.access(p, m))
         A["system"] = B("system", lambda c: it.system(c))
         A["popen"] = B("popen", lambda c, mode="r", *a: PyFile(it, c, "r", it.run_cmd(c, True, capture=True)[1], None))
@@ -2488,8 +2733,15 @@ def make_module(it, name):
         A["isdir"] = B("isdir", lambda p: h.isdir(p))
         A["islink"] = B("islink", lambda p: h.islink(p))
         A["ismount"] = B("ismount", lambda p: pp.normpath(p) in ("/", "/boot", "/srv/backup", "/proc", "/sys", "/dev", "/run"))
-        A["getsize"] = B("getsize", lambda p: h.stat(p).st_size)
-        A["getmtime"] = A["getctime"] = A["getatime"] = B("getmtime", lambda p: float(h.stat(p).st_mtime))
+        A["getsize"] = B("getsize", lambda p: h.stat(_fsp(p)).st_size)
+        A["getmtime"] = B("getmtime", lambda p: h.stat(_fsp(p)).st_mtime)
+        A["getctime"] = B("getctime", lambda p: h.stat(_fsp(p)).st_ctime)
+        A["getatime"] = B("getatime", lambda p: h.stat(_fsp(p)).st_atime)
+        return M
+
+    if name == "pathlib":
+        A["Path"] = A["PosixPath"] = TypeObj("PosixPath", None, lambda *a: PathObj(it, *a), "pathlib")
+        A["PurePath"] = A["PurePosixPath"] = A["Path"]
         return M
 
     if name == "platform":

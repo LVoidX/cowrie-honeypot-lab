@@ -108,14 +108,82 @@ def _flag_in(args, letter: str, longname: str, arg_opts: str) -> bool:
 
 
 class Command_stat(_sx.Command_stat):
-    def run(self):
-        _CUR_FS[0] = self.fs
-        self._deref = _flag_in(self.args, "L", "--dereference", "c")
-        return super().run()
-
     def ap(self, p: str) -> str:
         full = super().ap(p)
         return canon(self.fs, full, getattr(self, "_deref", False) or p.endswith("/"))
+
+    # round 9 (audit 6): one timestamp model (fsview.times: birth <= modify <= change, same ns as ls/find/python),
+    # real directory sizes (ls shows 20480 for a big dir, stat must too)
+    def ts(self, n, path, which):
+        from cowrie.commands import fsview
+        return fsview.times(self.fs, path, n)[which]
+
+    def _sz(self, n):
+        from cowrie.commands import fsview
+        return fsview.size(n), fsview.blocks(n)
+
+    def run(self):
+        _CUR_FS[0] = self.fs
+        self._deref = _flag_in(self.args, "L", "--dereference", "c")
+        args = [a for a in self.args]
+        plain = not any(a.startswith(("-c", "--format", "--printf", "-f", "--file-system", "-t", "--terse", "--help",
+                                      "--version")) or (a.startswith("-") and not a.startswith("--") and
+                                                       any(ch in a[1:] for ch in "cft")) for a in args if a != "--")
+        if not plain:
+            return _sx.Command_stat.run(self)
+        names = []
+        dd = False
+        for a in args:
+            if dd or not a.startswith("-") or a == "-":
+                names.append(a)
+            elif a == "--":
+                dd = True
+            elif a in ("-L", "--dereference"):
+                pass
+            elif a.startswith("--cached"):
+                pass
+            else:
+                return _sx.Command_stat.run(self)
+        if not names:
+            return _sx.Command_stat.run(self)
+        for nm in names:
+            p = self.ap(nm)
+            n = self.node(p, follow=self._deref)
+            if n is None:
+                self.errorWrite(f"stat: cannot statx '{nm}': No such file or directory\n")
+                self.exit_code = 1
+                continue
+            size, blocks = self._sz(n)
+            typ = self.FT.get(n[F.A_TYPE], "regular file")
+            if n[F.A_TYPE] == F.T_FILE and size == 0:
+                typ = "regular empty file"
+            from cowrie.commands import fsview
+            links = fsview.nlink(n)
+            nameline = f"{nm} -> {n[F.A_TARGET]}" if n[F.A_TYPE] == F.T_LINK else nm
+            ino = shared_ino(p, self.fs, follow=n[F.A_TYPE] != F.T_LINK)
+            uid, gid = n[F.A_UID], n[F.A_GID]
+            mnt = self.mnt(p)
+            self.write(f"  File: {nameline}\n  Size: {size:<10}\tBlocks: {blocks:<10} IO Block: 4096   {typ}\n"
+                       f"Device: {mnt[1]},{mnt[2]}\tInode: {ino:<10} Links: {links}\n"
+                       f"Access: ({n[F.A_MODE] & 0o7777:04o}/{self.modestr(n)})  Uid: ({uid:5d}/{self.uname(uid):>8})   "
+                       f"Gid: ({gid:5d}/{self.gname(gid):>8})\n"
+                       f"Access: {self.tfmt(n, p, 'a')}\nModify: {self.tfmt(n, p, 'm')}\nChange: {self.tfmt(n, p, 'c')}\n"
+                       f" Birth: {self.tfmt(n, p, 'b')}\n")
+
+    def format(self, fmt, nm, p, n, escapes) -> str:
+        size, blocks = self._sz(n)
+        from cowrie.commands import fsview
+        T = fsview.times(self.fs, p, n)
+        fix = {"s": str(size), "b": str(blocks), "h": str(fsview.nlink(n)),
+               "X": str(T["a"][0]), "Y": str(T["m"][0]), "Z": str(T["c"][0]), "W": str(T["b"][0])}
+
+        def sub(m):
+            k = m.group(2)
+            return "\x00HH" + k + "\x00" if k in fix and m.group(1) == "" else m.group(0)
+        raw = fmt.replace("%%", "\x00PCT\x00")
+        raw = re.sub(r"%([-+ #0-9]*)([sbhXYZW])", sub, raw)
+        out = _sx.Command_stat.format(self, raw.replace("\x00PCT\x00", "%%"), nm, p, n, escapes)
+        return re.sub("\x00HH(.)\x00", lambda m: fix[m.group(1)], out)
 
 
 _GNU_NOTE = re.compile(rb"\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00(.{20})", re.S)

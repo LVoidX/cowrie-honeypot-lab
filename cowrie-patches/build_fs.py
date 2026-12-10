@@ -34,7 +34,7 @@ ADMIN = ts("2025-03-18 13:05:00")      # mark sets the box up
 cfg = configparser.ConfigParser(interpolation=None)
 cfg.read(f"{COWRIE}/etc/cowrie.cfg")
 BOOT = cfg.getint("honeypot", "boot_epoch", fallback=ts("2026-10-21 03:12:00"))
-KVER = "6.1.0-21-amd64"
+KVER = "6.1.0-46-amd64"  # = persona KNEW, sysextra.KERNEL_FALLBACK
 NOW = int(time.time())
 
 if not os.path.exists(ORIG):
@@ -417,7 +417,8 @@ EXTRA_PKGS = ["borgbackup", "python3-msgpack", "python3-packaging", "python3-pyf
               "qemu-guest-agent", "readline-common", "logrotate", "man-db", "systemd-timesyncd", "dbus",
               "systemd", "systemd-sysv", "libpam-systemd", "ifupdown", "isc-dhcp-client", "grub-pc", "grub-efi-amd64",
               "curl", "ca-certificates", "htop", "tmux", "lsof", "netcat-openbsd", "dnsutils", "bash-completion",
-              "e2fsprogs", "parted", "xfsprogs", "smartmontools", "apt-listchanges", "needrestart", "pigz", "zstd", "openssl"]
+              "e2fsprogs", "parted", "xfsprogs", "smartmontools", "apt-listchanges", "needrestart", "pigz", "zstd", "openssl",
+              "dmidecode", "xz-utils"]  # round 9: important/standard, in every Debian cloud image
 debs = sorted(os.listdir(f"{FETCH}/debs"))
 names = {d.split("_")[0] for d in debs} | set(EXTRA_PKGS)
 stanzas = {}
@@ -444,10 +445,13 @@ for name in sorted(stanzas):
     ctl, data = _deb_tar(deb, "--ctrl-tarfile"), _deb_tar(deb, "--fsys-tarfile")
     if ctl is None or data is None:
         continue
-    cf = {}
+    cf, ctlfiles = {}, {}
     for m in ctl.getmembers():
         if m.isfile() and os.path.basename(m.name) in ("md5sums", "conffiles"):
             cf[os.path.basename(m.name)] = ctl.extractfile(m).read().decode("utf-8", "replace")
+        if m.isfile() and os.path.basename(m.name) in ("preinst", "postinst", "prerm", "postrm", "shlibs", "symbols",
+                                                       "triggers", "templates", "config"):
+            ctlfiles[os.path.basename(m.name)] = ctl.extractfile(m).read()  # round 9: /var/lib/dpkg/info/<pkg>.<x>
     members = []
     for m in data.getmembers():
         pth = m.name[1:] if m.name.startswith("./") else "/" + m.name
@@ -458,7 +462,8 @@ for name in sorted(stanzas):
     for pth, m in members:
         if pth in conff and m.isfile():
             cmd5[pth] = hashlib.md5(data.extractfile(m).read()).hexdigest()
-    DEBINFO[name] = {"members": members, "md5sums": cf.get("md5sums", ""), "conffiles": conff, "cmd5": cmd5}
+    DEBINFO[name] = {"members": members, "md5sums": cf.get("md5sums", ""), "conffiles": conff, "cmd5": cmd5,
+                     "ctl": ctlfiles}
 print("dpkg info from .debs:", len(DEBINFO))
 
 out = []
@@ -484,8 +489,8 @@ Section: kernel
 Installed-Size: 398636
 Maintainer: Debian Kernel Team <debian-kernel@lists.debian.org>
 Architecture: amd64
-Source: linux-signed-amd64 (6.1.90+1)
-Version: 6.1.90-1
+Source: linux-signed-amd64 (6.1.172+1)
+Version: 6.1.172-1
 Depends: kmod, linux-base (>= 4.3~), initramfs-tools (>= 0.120+deb8u2) | linux-initramfs-tool
 Recommends: firmware-linux-free, apparmor
 Suggests: linux-doc-6.1, debian-kernel-handbook, grub-pc | grub-efi-amd64 | extlinux
@@ -568,6 +573,9 @@ print("dpkg info lists:", len(_pinfo), "files added from .debs:", added)
 # ---------------------------------------------------------------- 5. the persona (BorgBackup repository server)
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "persona.py")).read())
 
+# ---------------------------------------------------------------- 5b. round 9 (audit 6): files with a size but no bytes
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "build_fs_r9.py")).read())
+
 # ---------------------------------------------------------------- 6. directory mtimes follow their newest entry
 def fix_dirs(n, path):
     newest = 0
@@ -583,6 +591,7 @@ def fix_dirs(n, path):
 
 fix_dirs(fsroot, "")
 fsroot[A_SIZE], fsroot[A_CTIME] = 4096, IMAGE + 900  # "/" was Docker's (size 0, 2024)
+r9_after_fix_dirs()
 pickle.dump(fsroot, open(PK, "wb"))
 subprocess.run(["chown", "-R", "cowrie:cowrie", DATA, HONEYFS, PK])
 print("pickle written:", PK)

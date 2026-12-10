@@ -15,7 +15,8 @@ from __future__ import annotations
 import re
 import time
 
-from cowrie.shell.arithmetic import ArithmeticExpansionError, evaluate
+from cowrie.shell import arithmetic as _arith_mod
+from cowrie.shell.arithmetic import ArithmeticExpansionError
 from cowrie.shell.command import HoneyPotCommand
 from cowrie.shell.pipe import BASH_BUILTINS
 
@@ -28,6 +29,11 @@ SPECIAL_BUILTINS = (".", ":", "break", "continue", "eval", "exec", "exit", "expo
                     "shift", "source", "times", "trap", "unset")
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)\Z", re.S)
+
+
+def evaluate(expr, lookup):
+    """round 9: always the current cowrie.shell.arithmetic.evaluate (hh_r9's bash 5.2 evaluator)."""
+    return _arith_mod.evaluate(expr, lookup)
 
 SHOPT_OPTS = (
     "autocd assoc_expand_once cdable_vars cdspell checkhash checkjobs checkwinsize cmdhist compat31 compat32 "
@@ -131,6 +137,13 @@ def _dq(value: str) -> str:
 def _sq(value: str) -> str:
     """Single-quote quoting as `alias` prints it."""
     return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _akey(key: str) -> str:
+    """An associative array key as declare -p prints it."""
+    if re.fullmatch(r"[A-Za-z0-9_@%+=:,./~^-]+", key):
+        return key
+    return _dq(key)
 
 
 def _setq(value: str) -> str:
@@ -641,6 +654,14 @@ class Command_declare(Base):
             fl = set(attrs.get(k, ())) | set(res.get(k, ("",))[0])
             if k in self.exported:
                 fl.add("x")
+            if v.startswith("H"):  # round 9: associative array
+                from cowrie.shell import hh_shell as _HH
+                d = _HH.h_decode(v)
+                fl.add("A")
+                fl.discard("a")
+                res[k] = ("".join(c for c in ATTR_ORDER if c in fl),
+                          "(" + "".join(f"[{_akey(x)}]={_dq(d[x])} " for x in _HH.h_order(d)) + ")", True)
+                continue
             if v.startswith("A"):  # round 8: indexed array (hh_shell encoding)
                 items = v[3:].split("") if len(v) > 3 else []
                 fl.add("a")
@@ -724,6 +745,21 @@ class Command_declare(Base):
                 self.exported.add(nm)
             if "x" in off:
                 self.exported.discard(nm)
+            from cowrie.shell import hh_shell as _HH
+            if "A" in fl and not m:  # round 9: declare -A m -> an empty associative array
+                cur = self.environ.get(nm)
+                if cur is None or _HH.h_decode(cur) is None:
+                    self.environ[nm] = _HH.h_encode({})
+            if m and (("A" in fl) or ("a" in fl)) and (m.group(3).startswith((_HH.KMARK, _HH.AMARK))):
+                k2, v2 = _HH.split_assign(f"{nm}{'+' if m.group(2) else ''}={m.group(3)}", self.environ, self.shell)
+                if "A" in fl and _HH.arr_decode(v2) is not None:
+                    v2 = _HH.h_encode({str(i): x for i, x in enumerate(_HH.arr_decode(v2))})
+                self.environ[k2] = v2
+                m = None
+            if m and m.group(3).startswith(_HH.KMARK):
+                k2, v2 = _HH.split_assign(f"{nm}{'+' if m.group(2) else ''}={m.group(3)}", self.environ, self.shell)
+                self.environ[k2] = v2
+                m = None
             if m:
                 val = m.group(3)
                 if "i" in fl:
@@ -853,12 +889,11 @@ class Command_let(Base):
             return
         last = 0
         for expr in self.args:
-            for part in self.split_commas(expr):
-                try:
-                    last = self.one(part)
-                except ArithmeticExpansionError as e:
-                    self.err(f"let: {e}", 1)
-                    return
+            try:
+                last = evaluate(expr, self.shell.get_variable)  # round 9
+            except ArithmeticExpansionError as e:
+                self.err(f"let: {e}", 1)
+                return
         self.exit_code = 0 if last != 0 else 1
 
     @staticmethod
@@ -1017,16 +1052,121 @@ class Command_source(Base):
         if self.fs.isdir(path):
             self.err(f"{fname}: is a directory", 1)
             return
-        from cowrie.shell.script import run_script_file
-        run_script_file(
-            self, path, name=fname, args=rest,
-            not_found_message=f"{self.pre()}{fname}: No such file or directory\n",
-            binary_message=f"{self.pre()}{fname}: cannot execute binary file\n",
-        )
+        try:
+            data = bytes(self.fs.file_contents(path) or b"")
+        except Exception:
+            self.err(f"{fname}: No such file or directory", 1)
+            return
+        if b"\x00" in data[:4096]:
+            self.err(f"{fname}: cannot execute binary file", 126)
+            return
+        splice_source(self.shell, data.decode("utf-8", "surrogateescape"), rest)
 
 
 class Command_dot(Command_source):
     cmdname = "."
+
+
+def splice_source(shell, text: str, args=None) -> None:
+    """round 9: queue `text` at the front of `shell`'s queue, as source/eval run code in the current shell."""
+    from cowrie.shell.honeypot import _Continuation
+    stmts = shell.bashparser.parse(text)
+    saved_q = shell.cmdpending
+    shell.cmdpending = []
+    try:
+        shell._queue_statements(stmts, text, 1)
+        new = shell.cmdpending
+    finally:
+        shell.cmdpending = saved_q
+    if new and getattr(new[0], "op", None) is not None:
+        try:
+            new[0].op = None
+        except Exception:
+            pass
+    if args:
+        saved = shell._positional_params()
+        shell.replace_positional_params(list(args))
+
+        def restore_args() -> None:
+            for key in shell._positional_params():
+                shell.environ.pop(key, None)
+            shell.environ.update(saved)
+            shell._advance()
+
+        new = [*new, _Continuation(restore_args, on_discard=lambda: None)]
+    shell.cmdpending[0:0] = new
+
+
+class Command_eval(Base):
+    """round 9: eval ARGS -> parsed and run in the current shell."""
+
+    def call(self) -> None:
+        text = " ".join(self.args)
+        if not text.strip():
+            return
+        stmts = self.shell.bashparser.parse(text)
+        err = self.shell._find_syntax_error(stmts)
+        if err is not None:
+            pre = f"{self.pre()}eval: line {err.lineno or 1}: "
+            if err.incomplete and err.opener:
+                last = text.count("\n") + 2
+                self.errorWrite(f"{pre}unexpected EOF while looking for matching `{err.opener}'\n"
+                                f"{self.pre()}eval: line {last}: syntax error: unexpected end of file\n")
+            elif err.incomplete or not err.token:
+                self.errorWrite(f"{pre}syntax error: unexpected end of file\n")
+            else:
+                lines = text.split("\n") or [""]
+                src = lines[min(max((err.lineno or 1) - 1, 0), len(lines) - 1)]
+                self.errorWrite(f"{pre}syntax error near unexpected token `{err.token}'\n{pre}`{src}'\n")
+            self.exit_code = 2
+            return
+        splice_source(self.shell, text)
+
+
+class Command_coproc(Base):
+    """round 9: coproc CMD -- a background job with COPROC=(63 60) and COPROC_PID; nothing is wired to its fds."""
+
+    def call(self) -> None:
+        import random as _r
+        import time as _t
+        from cowrie.shell import hh_shell as _HH
+        if not self.args:
+            return
+        proto = self.protocol
+        try:
+            pid = proto.next_pid()
+        except Exception:
+            pid = _r.randint(2000, 30000)
+        jobs = _HH.jobs_of(self.shell)
+        n = (max(j["n"] for j in jobs) + 1) if jobs else 1
+        jobs.append({"n": n, "pid": pid, "cmd": "coproc " + " ".join(self.args), "status": 0,
+                     "end": None, "start": _t.time()})
+        self.environ["COPROC"] = _HH.arr_encode(["63", "60"])
+        self.environ["COPROC_PID"] = str(pid)
+        self.environ["!"] = str(pid)
+        o = _HH.owner(self.shell)
+        if getattr(o, "interactive", False):
+            self.errorWrite(f"[{n}] {pid}\n")
+
+
+class Command_hh_readfile(Base):
+    """round 9: $(< file) -- the file's bytes, or bash's error."""
+
+    def call(self) -> None:
+        if not self.args:
+            return
+        fname = self.args[0]
+        path = self.fs.resolve_path(fname, self.cwd)
+        if not self.fs.exists(path):
+            self.err(f"{fname}: No such file or directory", 1)
+            return
+        if self.fs.isdir(path):
+            self.err(f"{fname}: Is a directory", 1)
+            return
+        try:
+            self.writeBytes(bytes(self.fs.file_contents(path) or b""))
+        except Exception:
+            self.err(f"{fname}: Permission denied", 1)
 
 
 # ---------------------------------------------------------------- getopts
@@ -1635,10 +1775,9 @@ class Command_mapfile(Base):
             items = items[:count]
         if trim:
             items = [x[:-1] if x.endswith(delim) else x for x in items]
-        # the shell has no arrays: $name is element 0, element i is also kept as name[i]
-        self.environ[name] = items[0] if items else ""
-        for i, x in enumerate(items):
-            self.environ[f"{name}[{i}]"] = x
+        # round 9: a real indexed array (hh_shell encoding)
+        from cowrie.shell import hh_shell as _HH
+        self.environ[name] = _HH.arr_encode(items)
 
 
 class Command_readarray(Command_mapfile):
@@ -1758,7 +1897,8 @@ for _name, _cls in {
     "disown": Command_disown, "times": Command_times, "pushd": Command_pushd, "popd": Command_popd,
     "dirs": Command_dirs, "builtin": Command_builtin, "enable": Command_enable, "compgen": Command_compgen,
     "complete": Command_complete, "compopt": Command_compopt, "caller": Command_caller, "bind": Command_bind,
-    "fc": Command_fc, "mapfile": Command_mapfile, "readarray": Command_readarray,
+    "fc": Command_fc, "mapfile": Command_mapfile, "coproc": Command_coproc, "readarray": Command_readarray,
     "tty": Command_tty, "/usr/bin/tty": Command_tty, "stty": Command_stty, "/usr/bin/stty": Command_stty,
+    "eval": Command_eval, "__hh_readfile": Command_hh_readfile,
 }.items():
     commands[_name] = _cls

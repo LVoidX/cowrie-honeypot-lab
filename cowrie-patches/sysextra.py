@@ -44,7 +44,11 @@ commands: dict = {}
 # =====================================================================================================
 # DATA
 # =====================================================================================================
-KERNEL_FALLBACK = ("6.1.0-21-amd64", "#1 SMP PREEMPT_DYNAMIC Debian 6.1.90-1 (2024-05-03)")
+# round 9: the kernel root installed by hand on 2026-10-21 (apt upgrade -y; reboot) = cowrie.cfg [shell]; the boots
+# before that ran the kernel of the 12.10 cloud image (unattended-upgrades blacklists linux-, see persona.py)
+KERNEL_FALLBACK = ("6.1.0-46-amd64", "#1 SMP PREEMPT_DYNAMIC Debian 6.1.172-1 (2026-10-08)")
+KERNEL_OLD = ("6.1.0-32-amd64", "#1 SMP PREEMPT_DYNAMIC Debian 6.1.129-1 (2025-02-27)")
+KPKG = {"6.1.0-46-amd64": "6.1.172-1", "6.1.0-32-amd64": "6.1.129-1"}
 SYSTEMD_VERSION = "252.39-1~deb12u2"  # = dpkg status / systemctl --version
 TASKS_LIMIT = 4575
 MEM_KB = (4054744, 2166112, 1328460, 3652120)  # total, free, cache, avail: same as the fake /proc/meminfo / top.py
@@ -495,8 +499,9 @@ libxtables12:amd64|1.8.9-2|amd64|netfilter xtables library
 libxxhash0:amd64|0.8.1-1|amd64|shared library for xxhash
 libzstd1:amd64|1.5.4+dfsg2-5|amd64|fast lossless compression algorithm
 linux-base|4.9|all|Linux image base package
-linux-image-6.1.0-21-amd64|6.1.90-1|amd64|Linux 6.1 for 64-bit PCs (signed)
-linux-image-amd64|6.1.90-1|amd64|Linux for 64-bit PCs (meta-package)
+linux-image-6.1.0-32-amd64|6.1.129-1|amd64|Linux 6.1 for 64-bit PCs (signed)
+linux-image-6.1.0-46-amd64|6.1.172-1|amd64|Linux 6.1 for 64-bit PCs (signed)
+linux-image-amd64|6.1.172-1|amd64|Linux for 64-bit PCs (meta-package)
 login|1:4.13+dfsg1-1+b1|amd64|system login tools
 logsave|1.47.0-2|amd64|save the output of a command in a log file
 lsof|4.95.0-1|amd64|utility to list open files
@@ -782,7 +787,7 @@ NOISE_FIRST = [2, 5, 14, 23, 27, 31, 36, 37, 39, 41, 42, 43, 45, 46, 47, 49, 51,
                149, 150, 152, 154, 157, 159, 160, 161, 162, 164, 165, 167, 170, 171, 175, 176, 177, 178, 179, 180, 181,
                182, 183, 185, 186, 187, 188, 189, 190, 191, 193, 194, 195, 196, 197, 200, 201, 202, 203, 204, 205, 206,
                207, 209, 210, 211, 212, 213, 216, 217, 218, 219, 220, 221, 222, 223]
-NOISE_SKIP = ("198.51.100.7", "203.0.113.20")
+NOISE_SKIP = ("198.51.100.7", "203.0.113.20", "198.51.100.8") + tuple(f"198.18.{i}." for i in range( 0, 16))  # + school eduroam 198.18.0.0/20
 RSYNC_SINCE = (2025, 3, 20)  # rsyncd.conf is dated 2025-03-19 14:55: first push the night after
 RSYNC_TOTAL0 = 18_731_402_117  # www01-static "total size" on the first night; random walk from there
 J_T, J_ID, J_PID, J_MSG, J_UNIT, J_KERN, J_PRIO = range(7)
@@ -806,7 +811,7 @@ def _pub_ip(r) -> str:
     while True:
         a, b = r.choice(NOISE_FIRST), r.randint(0, 255)
         ip = f"{a}.{b}.{r.randint(0, 255)}.{r.randint(1, 254)}"
-        if ip not in NOISE_SKIP and not (a == 158 and b == 178):
+        if not ip.startswith(NOISE_SKIP) and not (a == 158 and b == 178):
             return ip
 
 
@@ -933,7 +938,7 @@ class History:
     def _boot_lines(self, bi, b):
         add = self.add
         rootuuid = Base.FS_UUIDS["sda1"]
-        krel, kver = self.krel, self.kver
+        krel, kver = (self.krel, self.kver) if bi == len(self.boots) - 1 else KERNEL_OLD
         for dt, msg in KERNEL_LOG:
             if dt > 3.0:
                 continue  # after switch-root: interleaved with systemd below
@@ -1619,6 +1624,130 @@ def init_login_pid(proto) -> None:
         pass
 
 
+# ---- the visitor's own logins (round 9): every successful login from Cowrie's json logs (pty AND exec), with the
+# client port; journal gets all of them, wtmp/last/who only the pty ones (sshd writes utmp/wtmp only for a pty).
+_LG = {"files": {}, "sess": {}, "scanned": 0.0}
+_LG_LOCK = _threading.Lock()
+_LG_START = time.time()  # sessions without a close event that began before this process are 'gone' (crash/restart)
+
+
+def _iso(s: str) -> float:
+    try:
+        base = calendar.timegm(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S"))
+        frac = re.match(r"\.(\d+)", s[19:])
+        return base + (float("0." + frac.group(1)) if frac else 0.0)
+    except Exception:
+        return 0.0
+
+
+def scan_logins() -> dict:
+    """session id -> {start, end, user, ip, port, pty} from var/log/cowrie/cowrie.json* (incremental, cheap)."""
+    with _LG_LOCK:
+        now = time.time()
+        if now - _LG["scanned"] < 1.0:
+            return _LG["sess"]
+        _LG["scanned"] = now
+        d = CowrieConfig.get("honeypot", "log_path", fallback="var/log/cowrie")
+        try:
+            names = [n for n in _os.listdir(d) if n.startswith("cowrie.json")]
+        except OSError:
+            return _LG["sess"]
+        names.sort(key=lambda n: (n == "cowrie.json", n))
+        sess, conn = _LG["sess"], _LG.setdefault("conn", {})
+        for n in names:
+            path = _os.path.join(d, n)
+            try:
+                st = _os.stat(path)
+            except OSError:
+                continue
+            prev = _LG["files"].get(n)
+            off = prev[1] if (prev and prev[0] == st.st_ino and prev[1] <= st.st_size) else 0
+            if off == st.st_size:
+                continue
+            try:
+                with open(path, "rb") as f:
+                    f.seek(off)
+                    data = f.read()
+            except OSError:
+                continue
+            end = data.rfind(b"\n") + 1
+            _LG["files"][n] = (st.st_ino, off + end)
+            for line in data[:end].split(b"\n"):
+                if b'"cowrie.session.connect"' in line:
+                    kind = 0
+                elif b'"cowrie.login.success"' in line:
+                    kind = 1
+                elif b'"cowrie.session.closed"' in line:
+                    kind = 2
+                elif b'"cowrie.client.size"' in line:
+                    kind = 3
+                else:
+                    continue
+                try:
+                    e = _json.loads(line)
+                except ValueError:
+                    continue
+                sid = e.get("session")
+                if not sid:
+                    continue
+                if kind == 0:
+                    try:
+                        conn[sid] = int(e.get("src_port") or 0)
+                    except (TypeError, ValueError):
+                        conn[sid] = 0
+                    continue
+                rec = sess.get(sid)
+                if kind == 1:
+                    if rec is None:
+                        sess[sid] = {"start": _iso(e.get("timestamp", "")), "user": str(e.get("username", "")),
+                                     "ip": str(e.get("src_ip", "")), "end": None, "port": conn.pop(sid, 0),
+                                     "pty": e.get("protocol") == "telnet"}
+                elif rec is None:
+                    conn.pop(sid, None)
+                    continue
+                elif kind == 2:
+                    rec["end"] = _iso(e.get("timestamp", ""))
+                else:
+                    rec["pty"] = True
+            if len(conn) > 5000:
+                conn.clear()
+        return sess
+
+
+def _my_logins(proto, before: float):
+    """This visitor's (same source IP) earlier successful logins of the running boot, oldest first:
+    (start, end|None|'gone', user, ip, port, pty)."""
+    ip = str(getattr(proto, "realClientIP", None) or getattr(proto, "clientIP", None) or "127.0.0.1")
+    try:
+        me = str(proto.getProtoTransport().transportId)
+    except Exception:
+        me = ""
+    out = []
+    # 12-10: own IPs (the owner/hub/school, NOISE_SKIP) forget their test logins before var/lib/cowrie/own-cutoff (epoch),
+    # so a blind audit from home doesn't see dozens of our own probe logins as "someone else from my IP".
+    cut = 0.0
+    if ip.startswith(NOISE_SKIP):
+        try:
+            with open(_os.path.join(CowrieConfig.get("honeypot", "state_path", fallback="var/lib/cowrie"), "own-cutoff")) as f:
+                cut = float(f.read().strip() or 0)
+        except (OSError, ValueError):
+            cut = 0.0
+    for sid, r in list(scan_logins().items()):
+        if sid == me or r["ip"] != ip or not r["start"] or r["start"] >= before or r["start"] < cut:
+            continue
+        en = r["end"]
+        if en is None:
+            en = "gone" if r["start"] < _LG_START else None
+        else:
+            en = max(en, r["start"] + 0.5)
+        out.append((r["start"], en, r["user"], r["ip"], r["port"], r["pty"]))
+    out.sort(key=lambda x: x[0])
+    return out[-600:]
+
+
+_UIDS = {"root": (0, "/root"), "mark": (1000, "/home/mark"), "borg": (1001, "/srv/backup/borg")}
+
+
 class _Down(float):
     """Logout time of a session ended by a reboot (`last` prints 'down')."""
 
@@ -1649,20 +1778,19 @@ class Visit:
         self.pty = bool(getattr(getattr(proto, "terminal", None), "has_pty", True))
         lp = int(getattr(proto, "login_pid", 0) or 0) or (H.place(lt) + 6)
         cur_bi = H.boot_index(lt)
-        real = []
         try:
-            from cowrie.commands import fmtcmds as _fm
-            real = _fm._real_logins(_NS(protocol=proto), self.user, lt)
+            real = _my_logins(proto, lt - 1.0)
         except Exception:
             real = []
         vis = []
-        for i, (st, en, u, _t, ip) in enumerate(sorted(real, key=lambda x: x[0])):
+        for i, (st, en, u, ip, port, pty) in enumerate(real):
             if H.boot_index(st) != cur_bi:
                 continue
             r = random.Random(f"{host}:real:{int(st)}")
-            vis.append(dict(st=st, en=en, user=u, uid=self.uid, home=self.home, host=ip, port=r.randint(40000, 64999),
-                            auth="password", fp="", bi=cur_bi, kind="real", key=("r", i), down=False, sudo=[],
-                            cpu=0.0 if en == "gone" else (en - st) * 0.003,
+            uid_, home_ = _UIDS.get(u, (self.uid, self.home))
+            vis.append(dict(st=st, en=en, user=u, uid=uid_, home=home_, host=ip, port=port or r.randint(40000, 64999),
+                            auth="password", fp="", bi=cur_bi, kind="real", key=("r", int(st * 10)), down=False, sudo=[],
+                            pty=pty, cpu=0.0 if en in (None, "gone") else (en - st) * 0.003,
                             pid=login_pid_at(proto, st) or shift_pid(proto, H.place(st), st)))
         cur = dict(st=lt - 0.25, en=None, user=self.user, uid=self.uid, home=self.home, host=self.ip, port=self.port,
                    auth="password", fp="", bi=cur_bi, kind="cur", key=("cur",), down=False, sudo=[], cpu=0.0, pid=lp - 6)
@@ -1672,7 +1800,7 @@ class Visit:
         # pts numbers: lowest free, this login keeps pts/0 (= fmtcmds' former _wtmp)
         tty = {}
         placed = []
-        for s in sorted([x for x in sess if x["kind"] != "borg" and x["kind"] != "cur"], key=lambda x: x["st"]):
+        for s in sorted([x for x in sess if x["kind"] not in ("borg", "cur") and x.get("pty", True)], key=lambda x: x["st"]):
             e = _NS_END(s, now)
             used = {n for a, b, n in placed if a < e and b > s["st"]}
             if e > lt:
@@ -1683,6 +1811,9 @@ class Visit:
             placed.append((s["st"], e, n))
             tty[s["key"]] = f"pts/{n}"
         tty[("cur",)] = "pts/0" if self.pty else "notty"
+        for s in vis:
+            if not s.get("pty", True):
+                tty[s["key"]] = "notty"
         num = {}
         for bi in range(len(H.boots)):
             k = 0
@@ -1751,6 +1882,7 @@ class Visit:
         lines.sort(key=lambda x: x[0])
         self._lines = lines
         self._times = [x[0] for x in lines]
+        self.__dict__.pop("_short", None)  # journalctl's rendered-line cache is keyed by id(): stale after a rebuild
 
     def events(self, now: float | None = None):
         now = time.time() if now is None else now
@@ -1763,8 +1895,11 @@ class Visit:
             if s["kind"] == "borg":
                 continue
             if s["kind"] == "cur":
-                out.append((self.lt, None, s["user"], self.tty[s["key"]], s["host"], self.login_pid))
+                if self.pty:
+                    out.append((self.lt, None, s["user"], self.tty[s["key"]], s["host"], self.login_pid))
                 continue
+            if not s.get("pty", True):
+                continue  # exec without a pty: sshd writes no utmp/wtmp record (journal + loginctl still have it)
             if s.get("down"):
                 en = _Down(self.H.boots[s["bi"]][1])
             else:
@@ -6429,7 +6564,7 @@ class Command_sysctl(Base):
 
     def table(self):
         krel, kver = self.kernel()
-        build = kver or "#1 SMP PREEMPT_DYNAMIC Debian 6.1.90-1 (2024-05-03)"
+        build = kver or KERNEL_FALLBACK[1]
         d = {}
         for k, v in SYSCTL.items():
             d[k] = v.replace("{host}", self.host).replace("{krel}", krel).replace("{kver}", build).replace("{bootid}", str(_uuid.UUID(hex=self.boot_id()))) \

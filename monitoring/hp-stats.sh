@@ -93,6 +93,7 @@ if [ "$1" = "json" ]; then  # 2026-12-09: Home Hub HONEYPOT tab (hub.py /api/hon
   F=$(ls -tr $V/cowrie.json* 2>/dev/null | tail -3)
   python3 - $F <<'PY'
 import json, sys, collections, re, time, datetime, os, shutil
+OWNP = ("198.51.100.7", "203.0.113.20", "198.51.100.8") + tuple(f"198.18.{i}." for i in range( 0, 16))
 now = time.time(); day = now - 86400
 C = collections.Counter
 k24 = C(); pw = C(); usr = C(); ips = C(); cmd = C(); hours = [0] * 24
@@ -109,7 +110,7 @@ for fn in sys.argv[1:]:
         except Exception:
             continue
         first = ts if first is None else min(first, ts)
-        if ts < day or e.get("src_ip") in ("198.51.100.7", "203.0.113.20"):  # the owner's own tests/audits don't count
+        if ts < day or (e.get("src_ip") or "").startswith(OWNP):  # the owner's own tests/audits don't count
             continue
         k = e.get("eventid", ""); k24[k] += 1
         if k == "cowrie.session.connect":
@@ -145,6 +146,7 @@ F=$(ls -t $V/cowrie.json* 2>/dev/null | head -2)
 [ -z "$F" ] && { echo "no logs yet"; exit 0; }
 python3 - $F <<'PY'
 import json, sys, collections, re, time
+OWNP = ("198.51.100.7", "203.0.113.20", "198.51.100.8") + tuple(f"198.18.{i}." for i in range( 0, 16))
 since = time.time() - 86400
 c = collections.Counter; ev = c(); ips = set(); pw = c(); cmd = c(); dl = 0; ok = 0
 for fn in sys.argv[1:]:
@@ -155,7 +157,7 @@ for fn in sys.argv[1:]:
         try:
             if time.mktime(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S")) < since: continue
         except Exception: pass
-        if e.get("src_ip") in ("198.51.100.7", "203.0.113.20"): continue  # the owner's own tests/audits + the hub
+        if (e.get("src_ip") or "").startswith(OWNP): continue  # the owner's own tests/audits + the hub
         k = e.get("eventid", ""); ev[k] += 1; ips.add(e.get("src_ip"))
         if k.startswith("cowrie.login"): pw[f'{e.get("username","")}/{e.get("password","")}'] += 1
         if k == "cowrie.login.success": ok += 1

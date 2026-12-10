@@ -1156,6 +1156,220 @@ class Command_zcat(Command_gzip):
     mode = "zc"
 
 
+import lzma as _lzma  # noqa: E402
+
+
+def _xz_nice(n: int) -> str:
+    """xz -l size column: '1,234 B' / '23.3 KiB' / '101.6 MiB'."""
+    if n < 10000:
+        return f"{n:,} B"
+    v, u = float(n), 0
+    for u, name in enumerate(("KiB", "MiB", "GiB", "TiB"), 1):
+        v = n / 1024 ** u
+        if v < 10000 or name == "TiB":
+            return f"{v:,.1f} {name}"
+    return f"{n:,} B"
+
+
+class Command_xz(_SX.Base):
+    """round 9: xz-utils 5.4.1 (now in dpkg -l): xz / unxz / xzcat / lzma / unlzma / lzcat on real lzma data."""
+    cmd_name = "xz"
+    mode = "z"
+
+    def run(self):
+        sh, lg, names, a, i = set(), set(), [], list(self.args), 0
+        while i < len(a):
+            x = a[i]
+            if x == "--":
+                names += a[i + 1:]
+                break
+            if x.startswith("--"):
+                lg.add(x[2:].split("=", 1)[0])
+            elif x.startswith("-") and len(x) > 1:
+                sh |= set(x[1:])
+                if x[-1] == "T" and i + 1 < len(a):
+                    i += 1
+            else:
+                names.append(x)
+            i += 1
+        sh -= set("0123456789eT")
+        if "V" in sh or "version" in lg:
+            self.write("xz (XZ Utils) 5.4.1\nliblzma 5.4.1\n")
+            return
+        if "h" in sh or "H" in sh or "help" in lg:
+            self.write("Usage: xz [OPTION]... [FILE]...\nCompress or decompress FILEs in the .xz format.\n\n"
+                       "  -z, --compress      force compression\n  -d, --decompress    force decompression\n"
+                       "  -t, --test          test compressed file integrity\n  -l, --list          list information about .xz files\n"
+                       "  -k, --keep          keep (don't delete) input files\n  -f, --force         force overwrite of output file and (de)compress links\n"
+                       "  -c, --stdout        write to standard output and don't delete input files\n"
+                       "  -0 ... -9           compression preset; default is 6; take compressor *and*\n"
+                       "                      decompressor memory usage into account before using 7-9!\n"
+                       "  -e, --extreme       try to improve compression ratio by using more CPU time;\n"
+                       "                      does not affect decompressor memory requirements\n"
+                       "  -T, --threads=NUM   use at most NUM threads; the default is 1; set to 0\n"
+                       "                      to use as many threads as there are processor cores\n"
+                       "  -q, --quiet         suppress warnings; specify twice to suppress errors too\n"
+                       "  -v, --verbose       be verbose; specify twice for even more verbose\n"
+                       "  -h, --help          display this short help and exit\n  -H, --long-help     display the long help (lists also the advanced options)\n"
+                       "  -V, --version       display the version number and exit\n\n"
+                       "With no FILE, or when FILE is -, read standard input.\n\n"
+                       "Report bugs to <xz@tukaani.org> (in English or Finnish).\nXZ Utils home page: <https://tukaani.org/xz/>\n")
+            return
+        bad = sh - set("zdtlkfcqvS")
+        if bad:
+            self.errorWrite(f"{self.cmd_name}: invalid option -- '{sorted(bad)[0]}'\n{self.cmd_name}: Try `{self.cmd_name} --help' for more information.\n")
+            self.exit_code = 1
+            return
+        dec = self.mode in ("d", "c") or "d" in sh or lg & {"decompress", "uncompress"}
+        if "z" in sh or "compress" in lg:
+            dec = False
+        toout = self.mode == "c" or "c" in sh or lg & {"stdout", "to-stdout"}
+        keep = "k" in sh or "keep" in lg
+        force = "f" in sh or "force" in lg
+        if "l" in sh or "list" in lg:
+            return self.do_list(names)
+        test = "t" in sh or "test" in lg
+        if not names or names == ["-"]:
+            data = bytes(self.input_data or b"")
+            if getattr(self, "has_pty", False) and not self.input_data and not force:
+                self.errorWrite(f"{self.cmd_name}: Compressed data cannot be {'read from' if dec or test else 'written to'} a terminal\n")
+                self.exit_code = 1
+                return
+            if dec or test:
+                try:
+                    out = _lzma.decompress(data)
+                except _lzma.LZMAError:
+                    self.errorWrite(f"{self.cmd_name}: (stdin): File format not recognized\n")
+                    self.exit_code = 1
+                    return
+                if not test:
+                    self.writeBytes(out)
+            else:
+                self.writeBytes(_lzma.compress(data, format=_lzma.FORMAT_ALONE if self.cmd_name == "lzma" else _lzma.FORMAT_XZ))
+            return
+        for nm in names:
+            p = self.ap(nm)
+            if not self.fs.exists(p):
+                self.errorWrite(f"{self.cmd_name}: {nm}: No such file or directory\n")
+                self.exit_code = 1
+                continue
+            if self.fs.isdir(p):
+                self.errorWrite(f"{self.cmd_name}: {nm}: Is a directory, skipping\n")
+                self.exit_code = max(self.exit_code or 0, 2)
+                continue
+            data = self.read(p) or b""
+            node = self.node(p)
+            if dec or test:
+                if not test and not toout and not nm.endswith((".xz", ".txz", ".lzma", ".tlz")):
+                    self.errorWrite(f"{self.cmd_name}: {nm}: Filename has an unknown suffix, skipping\n")
+                    self.exit_code = max(self.exit_code or 0, 2)
+                    continue
+                try:
+                    out = _lzma.decompress(data)
+                except _lzma.LZMAError as e:
+                    msg = "Unexpected end of input" if data[:6] == b"\xfd7zXZ\x00" and "end" in str(e).lower() else \
+                        "Compressed data is corrupt" if data[:6] == b"\xfd7zXZ\x00" else "File format not recognized"
+                    self.errorWrite(f"{self.cmd_name}: {nm}: {msg}\n")
+                    self.exit_code = 1
+                    continue
+                if test:
+                    continue
+                if toout:
+                    self.writeBytes(out)
+                    continue
+                dst = nm[:-3] if nm.endswith(".xz") else nm[:-5] if nm.endswith(".lzma") else nm[:-4] + ".tar"
+                if not self._may_write(p):
+                    self.errorWrite(f"{self.cmd_name}: {dst}: Permission denied\n")
+                    self.exit_code = 1
+                    continue
+                self.put_file(self.ap(dst), out, node[F.A_MODE])
+                if not keep:
+                    self.fs.remove(p)
+            else:
+                if nm.endswith((".xz", ".txz")) and not force and not toout:
+                    self.errorWrite(f"{self.cmd_name}: {nm}: File already has `.xz' suffix, skipping\n")
+                    self.exit_code = max(self.exit_code or 0, 2)
+                    continue
+                out = _lzma.compress(data, format=_lzma.FORMAT_XZ, check=_lzma.CHECK_CRC64)
+                if toout:
+                    self.writeBytes(out)
+                    continue
+                if not self._may_write(p):
+                    self.errorWrite(f"{self.cmd_name}: {nm}.xz: Permission denied\n")
+                    self.exit_code = 1
+                    continue
+                self.put_file(self.ap(nm + ".xz"), out, node[F.A_MODE])
+                if not keep:
+                    self.fs.remove(p)
+
+    def _may_write(self, p):
+        perm = getattr(self.fs, "perm", None)
+        if perm is None:
+            return True
+        try:
+            return perm(p.rsplit("/", 1)[0] or "/", "w")
+        except Exception:
+            return True
+
+    def do_list(self, names):
+        if not names:
+            self.errorWrite(f"{self.cmd_name}: --list does not support reading from standard input\n")
+            self.exit_code = 1
+            return
+        rows, tc, tu = [], 0, 0
+        for nm in names:
+            p = self.ap(nm)
+            d = self.read(p) if self.fs.exists(p) and not self.fs.isdir(p) else None
+            if d is None:
+                self.errorWrite(f"{self.cmd_name}: {nm}: No such file or directory\n")
+                self.exit_code = 1
+                continue
+            try:
+                out = _lzma.decompress(d, format=_lzma.FORMAT_XZ)
+            except _lzma.LZMAError:
+                self.errorWrite(f"{self.cmd_name}: {nm}: File format not recognized\n")
+                self.exit_code = 1
+                continue
+            chk = {0: "None", 1: "CRC32", 4: "CRC64", 10: "SHA-256"}.get(d[7] & 0x0f if len(d) > 7 else 4, "Unknown-" + str(d[7] & 0x0f))
+            rows.append((nm, len(d), len(out), chk))
+            tc += len(d)
+            tu += len(out)
+        if not rows:
+            return
+        self.write("Strms  Blocks   Compressed Uncompressed  Ratio  Check   Filename\n")
+        for nm, c, u, chk in rows:
+            ratio = f"{c / u:.3f}" if u else "---"
+            self.write(f"{1:>5} {1:>7} {_xz_nice(c):>12} {_xz_nice(u):>12}  {ratio:>5}  {chk:<7} {nm}\n")
+        if len(rows) > 1:
+            ratio = f"{tc / tu:.3f}" if tu else "---"
+            self.write("-" * 79 + "\n")
+            self.write(f"{len(rows):>5} {len(rows):>7} {_xz_nice(tc):>12} {_xz_nice(tu):>12}  {ratio:>5}  {rows[0][3]:<7} {len(rows):>5} files\n")
+
+
+class Command_unxz(Command_xz):
+    cmd_name = "unxz"
+    mode = "d"
+
+
+class Command_xzcat(Command_xz):
+    cmd_name = "xzcat"
+    mode = "c"
+
+
+class Command_lzma(Command_xz):
+    cmd_name = "lzma"
+
+
+class Command_unlzma(Command_xz):
+    cmd_name = "unlzma"
+    mode = "d"
+
+
+class Command_lzcat(Command_xz):
+    cmd_name = "lzcat"
+    mode = "c"
+
+
 from cowrie.commands.cat import Command_cat as _StockCat  # noqa: E402
 
 _CAT_LONG = {"show-all": "A", "number-nonblank": "b", "show-ends": "E", "number": "n", "squeeze-blank": "s",
@@ -2641,7 +2855,7 @@ class Command_find(_SX.Base):
 
     def blocks_k(self, n):
         if n[F.A_TYPE] == F.T_DIR:
-            return 4
+            return max(4, -(-int(n[F.A_SIZE] or 4096) // 4096) * 4)
         if n[F.A_TYPE] == F.T_LINK:
             return 0
         sz = n[F.A_SIZE] or 0
@@ -2661,6 +2875,17 @@ class Command_find(_SX.Base):
         out = []
         i = 0
         ts = n[F.A_CTIME] or 0
+        TT = None
+
+        def tsel(which):  # round 9: the same atime/mtime/ctime/birth (+ns) as stat, ls and python
+            nonlocal TT
+            if TT is None:
+                try:
+                    from cowrie.commands import fsview
+                    TT = fsview.times(self.fs, real, n)
+                except Exception:
+                    TT = {k: (int(ts), 0) for k in "amcb"}
+            return TT[which]
         while i < len(f):
             c = f[i]
             if c == "\\" and i + 1 < len(f):
@@ -2681,7 +2906,7 @@ class Command_find(_SX.Base):
                 out.append(c)
                 i += 1
                 continue
-            m = re.match(r"%([-+ #0]*\d*(?:\.\d+)?)([%pfhPHmMugUGskbtacdilnyYDFS]|[TAC].)", f[i:])
+            m = re.match(r"%([-+ #0]*\d*(?:\.\d+)?)([%pfhPHmMugUGskbtacdilnyYDFS]|[TACB].)", f[i:])
             if not m:
                 out.append(f[i + 1] if f[i + 1] != "%" else "%")
                 i += 2
@@ -2689,7 +2914,7 @@ class Command_find(_SX.Base):
             flags, d = m.group(1), m.group(2)
             i += len(m.group(0))
             t = n[F.A_TYPE]
-            size = 4096 if t == F.T_DIR else (n[F.A_SIZE] or 0)
+            size = (int(n[F.A_SIZE] or 4096) or 4096) if t == F.T_DIR else (n[F.A_SIZE] or 0)
             v = ""
             if d == "%":
                 v = "%"
@@ -2722,7 +2947,8 @@ class Command_find(_SX.Base):
             elif d == "b":
                 v = str(self.blocks_k(n) * 2)
             elif d in ("t", "a", "c"):
-                v = time.strftime("%a %b %e %H:%M:%S.0000000000 %Y", time.localtime(ts))
+                sec, ns = tsel({"t": "m", "a": "a", "c": "c"}[d])
+                v = time.strftime("%a %b %e %H:%M:%S.", time.localtime(sec)) + f"{ns:09d}0" + time.strftime(" %Y", time.localtime(sec))
             elif d == "d":
                 v = str(depth)
             elif d == "i":
@@ -2734,24 +2960,32 @@ class Command_find(_SX.Base):
             elif d in ("y", "Y"):
                 v = {F.T_DIR: "d", F.T_LINK: "l", F.T_BLK: "b", F.T_CHR: "c", F.T_FIFO: "p", F.T_SOCK: "s"}.get(t, "f")
             elif d == "D":
-                v = "2049"
+                try:
+                    from cowrie.commands import fsview
+                    ma, mi = fsview.dev(real, self.user if isinstance(getattr(self, "user", None), dict) else {})
+                    v = str(ma * 256 + mi)
+                except Exception:
+                    v = "2049"
             elif d == "F":
                 v = self.fstype(real)
             elif d == "S":
                 v = "1.0" if size else "1.0"
-            elif d[0] in "TAC":
+            elif d[0] in "TACB":
                 k = d[1]
-                lt = time.localtime(ts)
+                sec, ns = tsel({"T": "m", "A": "a", "C": "c", "B": "b"}[d[0]])
+                lt = time.localtime(sec)
                 if k == "@":
-                    v = f"{ts:.10f}"
+                    v = f"{sec}.{ns:09d}0"
                 elif k == "+":
-                    v = time.strftime("%Y-%m-%d+%H:%M:%S", lt) + ".0000000000"
+                    v = time.strftime("%Y-%m-%d+%H:%M:%S", lt) + f".{ns:09d}0"
                 elif k in "aAbBcdDeFhHIjklmMnpRrsStTuUVwWxXyYZz":
                     v = time.strftime("%" + k, lt)
                     if k == "T":
-                        v += ".0000000000"
+                        v += f".{ns:09d}0"
+                    elif k == "S":
+                        v += f".{ns:09d}0"
                     elif k == "s":
-                        v = str(int(ts))
+                        v = str(sec)
                 else:
                     v = ""
             if flags:
@@ -2798,6 +3032,9 @@ _reg(Command_bash, "bash", "/bin/bash", "/usr/bin/bash", "sh", "/bin/sh", "/usr/
 _reg(Command_yes, "yes", "/usr/bin/yes", "/bin/yes")
 _reg(Command_sleep, "sleep", "/bin/sleep", "/usr/bin/sleep")
 for _c, _n in ((Command_gzip, "gzip"), (Command_gunzip, "gunzip"), (Command_zcat, "zcat")):
+    _reg(_c, _n, f"/usr/bin/{_n}", f"/bin/{_n}")
+for _c, _n in ((Command_xz, "xz"), (Command_unxz, "unxz"), (Command_xzcat, "xzcat"), (Command_lzma, "lzma"),
+               (Command_unlzma, "unlzma"), (Command_lzcat, "lzcat")):
     _reg(_c, _n, f"/usr/bin/{_n}", f"/bin/{_n}")
 _reg(Command_cat, "cat", "/bin/cat", "/usr/bin/cat")
 _reg(Command_dd, "dd", "/bin/dd", "/usr/bin/dd")

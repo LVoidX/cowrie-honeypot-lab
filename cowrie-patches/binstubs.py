@@ -17,6 +17,7 @@ import getopt
 import hashlib
 import ipaddress
 import math
+import fnmatch
 import os
 import posixpath
 import random
@@ -30,10 +31,13 @@ from twisted.internet import reactor
 from cowrie.core.config import CowrieConfig
 from cowrie.shell import fs as F
 from cowrie.commands.sysextra import Base, MOUNTS, DISKS, pad_table
+from cowrie.commands import sysextra as _SX
 
 commands: dict = {}
 
-KVER = "6.1.0-21-amd64"
+# round 9: the running kernel = cowrie.cfg [shell] (sysextra holds the fallback and the previous boots' kernel)
+KVER = CowrieConfig.get("shell", "kernel_version", fallback=_SX.KERNEL_FALLBACK[0])
+KBUILD = CowrieConfig.get("shell", "kernel_build_string", fallback=_SX.KERNEL_FALLBACK[1])
 SYSTEMD_VER = ("systemd 252 (252.39-1~deb12u2)\n+PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT -GNUTLS "
                "+OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 "
                "-PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP "
@@ -2890,6 +2894,25 @@ class Command_dmesg(B):
             self.errorWrite("dmesg: read kernel buffer failed: Operation not permitted\n")
             self.exit_code = 1
             return
+        # round 9: the ring buffer of THIS boot from sysextra.KERNEL_LOG (= journalctl -k), running kernel from cowrie.cfg
+        try:
+            b = self.boot
+            rootuuid = Base.FS_UUIDS["sda1"]
+            notime = any(x in ("-t", "--notime") for x in a)
+            ctime = any(x in ("-T", "--ctime") for x in a)
+            out = []
+            for dt, msg in sorted(_SX.KERNEL_LOG, key=lambda x: x[0]):
+                m = msg.format(krel=KVER, kver=KBUILD, rootuuid=rootuuid, audit=f"{b + dt - 0.02:.3f}")
+                if notime:
+                    out.append(m)
+                elif ctime:
+                    out.append(time.strftime("[%a %b %e %H:%M:%S %Y] ", time.gmtime(b + dt)) + m)
+                else:
+                    out.append(f"[{dt:12.6f}] {m}")
+            self.write("\n".join(out) + "\n")
+            return
+        except Exception:
+            pass
         txt = b""
         base = CowrieConfig.get("honeypot", "txtcmds_path", fallback="")
         for p in (f"{base}/../dmesg.txt", f"{base}/bin/dmesg", f"{base}/usr/bin/dmesg", "share/cowrie/txtcmds/bin/dmesg"):
@@ -4640,7 +4663,7 @@ class PyInterp:
         if name in ("getpass.getuser",):
             return cmd.username
         if name == "os.uname":
-            return ("Linux", cmd.host, KVER, "#1 SMP PREEMPT_DYNAMIC Debian 6.1.90-1 (2024-05-03)", "x86_64")
+            return ("Linux", cmd.host, KVER, KBUILD, "x86_64")
         if name in ("socket.gethostname", "platform.node"):
             return cmd.host
         if name == "platform.system":
@@ -6149,7 +6172,7 @@ class Command_borg(B):
                         "  File \"/usr/lib/python3/dist-packages/borg/repository.py\", line 427, in open\n"
                         "    st = os.stat(path)\n         ^^^^^^^^^^^^^\n"
                         f"PermissionError: [Errno 13] Permission denied: '{rp}'\n\n"
-                        f"Platform: Linux {self.host} {KVER} #1 SMP PREEMPT_DYNAMIC Debian 6.1.90-1 (2024-05-03) x86_64\n"
+                        f"Platform: Linux {self.host} {KVER} {KBUILD} x86_64\n"
                         "Linux: Unknown Linux  \n"
                         "Borg: 1.2.4  Python: CPython 3.11.2 msgpack: 1.0.3 fuse: llfuse 1.4.1 [pyfuse3,llfuse]\n"
                         f"PID: {self.pid}  CWD: {self.cwd}\nsys.argv: {self.argv_full!r}\nSSH_ORIGINAL_COMMAND: None\n\n")
@@ -6958,6 +6981,130 @@ DEB_MIRROR = "http://deb.debian.org/debian"
 DEB_SEC = "http://deb.debian.org/debian-security"
 
 
+# ---- sshd -T (round 9): the effective config from /etc/ssh/sshd_config + its Include, OpenSSH 9.2p1 defaults + order
+_SSHD_DEFAULTS = [
+    ("port", "22"), ("addressfamily", "any"), ("listenaddress", None), ("usepam", "no"), ("logingracetime", "120"),
+    ("x11displayoffset", "10"), ("maxauthtries", "6"), ("maxsessions", "10"), ("clientaliveinterval", "0"),
+    ("clientalivecountmax", "3"), ("streamlocalbindmask", "0177"), ("permitrootlogin", "without-password"),
+    ("ignorerhosts", "yes"), ("ignoreuserknownhosts", "no"), ("hostbasedauthentication", "no"),
+    ("hostbasedusesnamefrompacketonly", "no"), ("pubkeyauthentication", "yes"), ("kerberosauthentication", "no"),
+    ("kerberosorlocalpasswd", "yes"), ("kerberosticketcleanup", "yes"), ("gssapiauthentication", "no"),
+    ("gssapicleanupcredentials", "yes"), ("gssapikeyexchange", "no"), ("gssapistrictacceptorcheck", "yes"),
+    ("gssapistorecredentialsonrekey", "no"),
+    ("gssapikexalgorithms", "gss-group14-sha256-,gss-group16-sha512-,gss-nistp256-sha256-,gss-curve25519-sha256-,gss-group14-sha1-,gss-gex-sha1-"),
+    ("passwordauthentication", "yes"), ("kbdinteractiveauthentication", "yes"), ("printmotd", "yes"),
+    ("printlastlog", "yes"), ("x11forwarding", "no"), ("x11uselocalhost", "yes"), ("permittty", "yes"),
+    ("permituserrc", "yes"), ("strictmodes", "yes"), ("tcpkeepalive", "yes"), ("permitemptypasswords", "no"),
+    ("compression", "yes"), ("gatewayports", "no"), ("usedns", "no"), ("allowtcpforwarding", "yes"),
+    ("allowagentforwarding", "yes"), ("disableforwarding", "no"), ("allowstreamlocalforwarding", "yes"),
+    ("streamlocalbindunlink", "no"), ("fingerprinthash", "SHA256"), ("exposeauthinfo", "no"),
+    ("pidfile", "/run/sshd.pid"), ("modulifile", "/etc/ssh/moduli"), ("xauthlocation", "/usr/bin/xauth"),
+    ("ciphers", "chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com"),
+    ("macs", "umac-64-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,"
+             "hmac-sha1-etm@openssh.com,umac-64@openssh.com,umac-128@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1"),
+    ("banner", "none"), ("forcecommand", "none"), ("chrootdirectory", "none"), ("trustedusercakeys", "none"),
+    ("revokedkeys", "none"), ("securitykeyprovider", "internal"), ("authorizedprincipalsfile", "none"),
+    ("versionaddendum", "none"), ("authorizedkeyscommand", "none"), ("authorizedkeyscommanduser", "none"),
+    ("authorizedprincipalscommand", "none"), ("authorizedprincipalscommanduser", "none"), ("hostkeyagent", "none"),
+    ("kexalgorithms", "sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,"
+                      "ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256,diffie-hellman-group16-sha512,"
+                      "diffie-hellman-group18-sha512,diffie-hellman-group14-sha256"),
+    ("casignaturealgorithms", "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,"
+                              "sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256"),
+    ("hostbasedacceptedalgorithms", "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,"
+     "ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,"
+     "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,"
+     "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,"
+     "sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256"),
+    ("hostkeyalgorithms", None), ("pubkeyacceptedalgorithms", None),
+    ("loglevel", "INFO"), ("syslogfacility", "AUTH"), ("authorizedkeysfile", ".ssh/authorized_keys .ssh/authorized_keys2"),
+    ("hostkey", None), ("acceptenv", None), ("authenticationmethods", "any"), ("subsystem", None),
+    ("maxstartups", "10:30:100"), ("persourcemaxstartups", "none"), ("persourcenetblocksize", "32:128"),
+    ("permittunnel", "no"), ("ipqos", "lowdelay throughput"), ("rekeylimit", "0 0"), ("permitopen", "any"),
+    ("permitlisten", "any"), ("permituserenvironment", "no"), ("pubkeyauthoptions", "none"),
+]
+_SSHD_ALIAS = {"challengeresponseauthentication": "kbdinteractiveauthentication", "pubkeyacceptedkeytypes": "pubkeyacceptedalgorithms",
+               "hostbasedacceptedkeytypes": "hostbasedacceptedalgorithms", "dsaauthentication": "pubkeyauthentication",
+               "skeyauthentication": "kbdinteractiveauthentication"}
+_SSHD_MULTI = ("hostkey", "acceptenv", "listenaddress", "port", "subsystem")
+_SSHD_PRL = {"yes": "yes", "no": "no", "without-password": "without-password", "prohibit-password": "without-password",
+             "forced-commands-only": "forced-commands-only"}
+
+
+def _sshd_T(cmd) -> str:
+    seen, multi = {}, {k: [] for k in _SSHD_MULTI}
+
+    def load(path, depth=0):
+        try:
+            txt = cmd.fs.file_contents(path).decode("utf-8", "replace")
+        except Exception:
+            return
+        in_match = False
+        for ln in txt.splitlines():
+            ln = ln.split("#", 1)[0].strip() if not ln.lstrip().startswith("#") else ""
+            if not ln:
+                continue
+            parts = re.split(r"\s+|\s*=\s*", ln, maxsplit=1)
+            k = parts[0].lower()
+            v = parts[1].strip() if len(parts) > 1 else ""
+            k = _SSHD_ALIAS.get(k, k)
+            if k == "match":
+                in_match = True
+                continue
+            if in_match:
+                continue
+            if k == "include" and depth < 8:
+                for pat in v.split():
+                    pat = pat if pat.startswith("/") else "/etc/ssh/" + pat
+                    d, base = posixpath.split(pat)
+                    try:
+                        names = sorted(n for n in cmd.fs.listdir(d) if fnmatch.fnmatchcase(n, base))
+                    except Exception:
+                        names = []
+                    for n in names:
+                        load(f"{d}/{n}", depth + 1)
+                continue
+            if k in multi:
+                if k == "acceptenv":
+                    multi[k] += v.split()
+                else:
+                    multi[k].append(v)
+                continue
+            if k not in seen:  # sshd: the first value obtained wins
+                seen[k] = v
+    load("/etc/ssh/sshd_config")
+    out = []
+    ports = multi["port"] or ["22"]
+    for k, dv in _SSHD_DEFAULTS:
+        if k == "port":
+            out += [f"port {p}" for p in ports]
+        elif k == "listenaddress":
+            la = multi["listenaddress"]
+            if la:
+                out += [f"listenaddress {x}:{ports[0]}" if ":" not in x else f"listenaddress [{x}]:{ports[0]}" for x in la]
+            else:
+                for p in ports:
+                    out += [f"listenaddress [::]:{p}", f"listenaddress 0.0.0.0:{p}"]
+        elif k == "hostkey":
+            hk = multi["hostkey"] or ["/etc/ssh/ssh_host_rsa_key", "/etc/ssh/ssh_host_ecdsa_key", "/etc/ssh/ssh_host_ed25519_key"]
+            out += [f"hostkey {x}" for x in hk]
+        elif k == "acceptenv":
+            out += [f"acceptenv {x}" for x in multi["acceptenv"]]
+        elif k == "subsystem":
+            out += [f"subsystem {' '.join(x.split())}" for x in multi["subsystem"]]
+        elif k in ("hostkeyalgorithms", "pubkeyacceptedalgorithms"):
+            out.append(f"{k} " + seen.get(k, _SSHD_DEFAULTS[[x[0] for x in _SSHD_DEFAULTS].index("hostbasedacceptedalgorithms")][1]))
+        else:
+            v = seen.get(k, dv)
+            if k == "permitrootlogin":
+                v = _SSHD_PRL.get(v.lower(), v)
+            elif v.lower() in ("yes", "no"):
+                v = v.lower()
+            out.append(f"{k} {v}")
+    return "\n".join(out) + "\n"
+
+
+
 class Command_apt_cache(B):
     cmd_name = "apt-cache"
 
@@ -6981,13 +7128,17 @@ class Command_apt_cache(B):
         verb, rest = a[0], a[1:]
         pk = {p["name"]: p for p in _pkgs(self)}
         if verb == "policy":
+            try:
+                _dv = self.fs.file_contents("/etc/debian_version").decode().strip() or "12.15"
+            except Exception:
+                _dv = "12.15"
             if not rest:
                 self.write("Package files:\n 100 /var/lib/dpkg/status\n     release a=now\n"
                            f" 500 {DEB_SEC} bookworm-security/main amd64 Packages\n     release v=12,o=Debian,a=stable-security,n=bookworm-security,l=Debian-Security,c=main,b=amd64\n"
                            "     origin deb.debian.org\n"
                            f" 500 {DEB_MIRROR} bookworm-updates/main amd64 Packages\n     release v=12-updates,o=Debian,a=stable-updates,n=bookworm-updates,l=Debian,c=main,b=amd64\n"
                            "     origin deb.debian.org\n"
-                           f" 500 {DEB_MIRROR} bookworm/main amd64 Packages\n     release v=12.11,o=Debian,a=stable,n=bookworm,l=Debian,c=main,b=amd64\n"
+                           f" 500 {DEB_MIRROR} bookworm/main amd64 Packages\n     release v={_dv},o=Debian,a=stable,n=bookworm,l=Debian,c=main,b=amd64\n"
                            "     origin deb.debian.org\nPinned packages:\n")
                 return
             for n in rest:
@@ -7153,8 +7304,16 @@ APT::Authentication::TrustCDROM "true";
 APT::NeverAutoRemove "";
 APT::NeverAutoRemove:: "^firmware-linux.*";
 APT::NeverAutoRemove:: "^linux-firmware$";
-APT::NeverAutoRemove:: "^linux-image-6\\.1\\.0-21-amd64$";
-APT::NeverAutoRemove:: "^linux-headers-6\\.1\\.0-21-amd64$";
+APT::NeverAutoRemove:: "^linux-.*-6\\.1\\.0-32-amd64$";
+APT::NeverAutoRemove:: "^linux-.*-6\\.1\\.0-46-amd64$";
+APT::NeverAutoRemove:: "^kfreebsd-.*-6\\.1\\.0-32-amd64$";
+APT::NeverAutoRemove:: "^kfreebsd-.*-6\\.1\\.0-46-amd64$";
+APT::NeverAutoRemove:: "^gnumach-.*-6\\.1\\.0-32-amd64$";
+APT::NeverAutoRemove:: "^gnumach-.*-6\\.1\\.0-46-amd64$";
+APT::NeverAutoRemove:: "^.*-modules-6\\.1\\.0-32-amd64$";
+APT::NeverAutoRemove:: "^.*-modules-6\\.1\\.0-46-amd64$";
+APT::NeverAutoRemove:: "^.*-kernel-6\\.1\\.0-32-amd64$";
+APT::NeverAutoRemove:: "^.*-kernel-6\\.1\\.0-46-amd64$";
 APT::VersionedKernelPackages "";
 APT::VersionedKernelPackages:: "linux-.*";
 APT::Never-MarkAuto-Sections "";
@@ -8340,12 +8499,7 @@ class Command_misc(B):
         if "-t" in a:
             return
         if "-T" in a:
-            self.write("port 22\naddressfamily any\nlistenaddress [::]:22\nlistenaddress 0.0.0.0:22\nusepam yes\nlogingracetime 120\n"
-                       "x11displayoffset 10\nmaxauthtries 6\nmaxsessions 10\nclientaliveinterval 0\nclientalivecountmax 3\n"
-                       "permitrootlogin without-password\nkbdinteractiveauthentication no\npasswordauthentication yes\n"
-                       "pubkeyauthentication yes\nx11forwarding yes\nprintmotd no\nacceptenv LANG LC_*\n"
-                       "subsystem sftp /usr/lib/openssh/sftp-server\nauthorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2\n"
-                       "hostkey /etc/ssh/ssh_host_rsa_key\nhostkey /etc/ssh/ssh_host_ecdsa_key\nhostkey /etc/ssh/ssh_host_ed25519_key\n")
+            self.write(_sshd_T(self))
             return
         if "-D" in a or "-d" in a or True:
             self.errorWrite("Bind to port 22 on 0.0.0.0 failed: Address already in use.\nBind to port 22 on :: failed: Address already in use.\n"
@@ -8790,7 +8944,7 @@ class Command_aws(B):
         a = list(self.args)
         if self.cmd_name == "aws_completer":
             return
-        kver = CowrieConfig.get("shell", "kernel_version", fallback="6.1.0-28-cloud-amd64")
+        kver = CowrieConfig.get("shell", "kernel_version", fallback=KVER)
         if "--version" in a:
             self.write(f"aws-cli/2.15.30 Python/3.11.6 Linux/{kver} exe/x86_64.debian.12 prompt/off\n")
             return
@@ -8810,33 +8964,63 @@ class Command_aws(B):
                 self.exit_code = 1 if len(cmds) == 1 else 252
                 return
         home = "/root" if self.is_root else f"/home/{self.login_name()}"
-        has_creds = self.fs.exists(f"{home}/.aws/credentials")
+        # round 9: ~/.aws holds only the backup-s3 profile (aws configure --profile backup-s3); no default profile
+        profiles, regions, keys, secrets = [], {}, {}, {}
+        for fn in ("credentials", "config"):
+            try:
+                txt = self.fs.file_contents(f"{home}/.aws/{fn}").decode("utf-8", "replace")
+            except Exception:
+                continue
+            cur = None
+            for ln in txt.splitlines():
+                m = re.match(r"\s*\[(?:profile\s+)?([^\]]+?)\s*\]", ln)
+                if m:
+                    cur = m.group(1)
+                    if cur not in profiles:
+                        profiles.append(cur)
+                    continue
+                m = re.match(r"\s*(\w+)\s*=\s*(\S+)", ln)
+                if m and cur:
+                    if m.group(1) == "region":
+                        regions[cur] = m.group(2)
+                    elif m.group(1) == "aws_access_key_id":
+                        keys[cur] = m.group(2)
+                    elif m.group(1) == "aws_secret_access_key":
+                        secrets[cur] = m.group(2)
+        prof, explicit = "default", False
+        for k, x in enumerate(a):
+            if x == "--profile" and k + 1 < len(a):
+                prof, explicit = a[k + 1], True
+            elif x.startswith("--profile="):
+                prof, explicit = x.split("=", 1)[1], True
+        if explicit and prof not in profiles:
+            self.errorWrite(f"\nThe config profile ({prof}) could not be found\n")
+            self.exit_code = 255
+            return
         if cmds[0] == "configure":
             if cmds[1] == "list-profiles":
-                if has_creds:
-                    self.write("default\nbackup-s3\n")
+                self.write("".join(x + "\n" for x in profiles))
                 return
             if cmds[1] == "list":
-                src = "shared-credentials-file" if has_creds else ""
-                try:
-                    _c = self.fs.file_contents(f"{home}/.aws/credentials").decode("utf-8", "replace")
-                    key = "****************" + re.search(r"aws_access_key_id\s*=\s*(\S+)", _c).group(1)[-4:]
-                except Exception:
-                    key = "****************" + "Q7XZ"
-                self.write("      Name                    Value             Type    Location\n"
-                           "      ----                    -----             ----    --------\n"
-                           "   profile                <not set>             None    None\n"
-                           f"access_key     {key:>20} {src:>16}    \n"
-                           f"secret_key     {key:>20} {src:>16}    \n"
-                           f"    region                eu-west-1      config-file    ~/.aws/config\n" if has_creds else
-                           "      Name                    Value             Type    Location\n"
-                           "      ----                    -----             ----    --------\n"
-                           "   profile                <not set>             None    None\n"
-                           "access_key                <not set>             None    None\n"
-                           "secret_key                <not set>             None    None\n"
-                           "    region                <not set>             None    None\n")
+                row = lambda n, v, t, l: f"{n:>10} {v:>24} {t:>16}    {l}\n"
+                ns = ("<not set>", "None", "None")
+                out = row("Name", "Value", "Type", "Location") + row("----", "-----", "----", "--------")
+                out += row("profile", *((prof, "manual", "--profile") if explicit else ns))
+                if prof in keys:
+                    out += row("access_key", "****************" + keys[prof][-4:], "shared-credentials-file", "")
+                    out += row("secret_key", "****************" + secrets.get(prof, "????")[-4:], "shared-credentials-file", "")
+                else:
+                    out += row("access_key", *ns) + row("secret_key", *ns)
+                out += row("region", *((regions[prof], "config-file", "~/.aws/config") if prof in regions else ns))
+                self.write(out)
+            elif cmds[1] == "get" and len(cmds) > 2:
+                v = {"region": regions.get(prof), "aws_access_key_id": None}.get(cmds[2])
+                if v:
+                    self.write(v + "\n")
+                else:
+                    self.exit_code = 1
             return
-        if not has_creds:
+        if prof not in keys:
             self.errorWrite("\nUnable to locate credentials. You can configure credentials by running \"aws configure\".\n")
             self.exit_code = 253
             return
@@ -8854,3 +9038,137 @@ class Command_aws(B):
 for _p in ("/usr/local/bin/aws", "aws"):
     commands[_p] = Command_aws
 commands["/usr/local/bin/aws_completer"] = commands["aws_completer"] = type("Command_aws_completer", (Command_aws,), {"cmd_name": "aws_completer"})
+
+
+class Command_wg(B):
+    """/usr/bin/wg (wireguard-tools 1.0.20210914, installed 2025-06 for the office VPN). No interface is up."""
+    cmd_name = "wg"
+
+    def run(self):
+        a = list(self.args)
+        sub = a[0] if a else "show"
+        if sub in ("--version", "-v", "version"):
+            self.write("wireguard-tools v1.0.20210914 - https://git.zx2c4.com/wireguard-tools/\n")
+            return
+        if sub in ("--help", "-h", "help"):
+            self.write("Usage: wg <cmd> [<args>]\n\nAvailable subcommands:\n"
+                       "  show: Shows the current configuration and device information\n"
+                       "  showconf: Shows the current configuration of a given WireGuard interface, for use with `setconf'\n"
+                       "  set: Change the current configuration, add peers, remove peers, or change peers\n"
+                       "  setconf: Applies a configuration file to a WireGuard interface\n"
+                       "  addconf: Appends a configuration file to a WireGuard interface\n"
+                       "  syncconf: Synchronizes a configuration file to a WireGuard interface\n"
+                       "  genkey: Generates a new private key and writes it to stdout\n"
+                       "  genpsk: Generates a new preshared key and writes it to stdout\n"
+                       "  pubkey: Reads a private key from stdin and writes a public key to stdout\n"
+                       "You may pass `--help' to any of these subcommands to view usage.\n")
+            return
+        if sub in ("genkey", "genpsk"):
+            import base64 as _b64
+            import os as _o
+            k = bytearray(_o.urandom(32))
+            if sub == "genkey":
+                k[0] &= 248; k[31] = (k[31] & 127) | 64
+            self.write(_b64.b64encode(bytes(k)).decode() + "\n")
+            return
+        if sub == "pubkey":
+            import base64 as _b64
+            import hashlib as _h
+            data = (self.input_data or b"") if isinstance(getattr(self, "input_data", None), bytes) else b""
+            try:
+                raw = _b64.b64decode(data.strip(), validate=True)
+                ok = len(raw) == 32
+            except Exception:
+                ok = False
+            if not ok:
+                self.errorWrite("pubkey: Key is not the correct length or format\n")
+                self.exit_code = 1
+                return
+            self.write(_b64.b64encode(_h.sha256(b"x25519:" + raw).digest()).decode() + "\n")
+            return
+        if sub in ("show", "showconf", "set", "setconf", "addconf", "syncconf"):
+            if not self.is_root:
+                self.errorWrite("Unable to access interface: Operation not permitted\n")
+                self.exit_code = 1
+                return
+            if sub == "show" and (len(a) < 2 or a[1] in ("all", "interfaces")):
+                return  # no WireGuard interface exists
+            self.errorWrite("Unable to access interface: No such device\n")
+            self.exit_code = 1
+            return
+        self.errorWrite(f"Invalid subcommand: `{sub}'\n")
+        self.exit_code = 1
+
+
+class Command_wg_quick(B):
+    cmd_name = "wg-quick"
+
+    def run(self):
+        a = list(self.args)
+        if len(a) != 2 or a[0] not in ("up", "down", "save", "strip"):
+            self.errorWrite("Usage: wg-quick [ up | down | save | strip ] [ CONFIG_FILE | INTERFACE ]\n\n"
+                            "  CONFIG_FILE is a configuration file, whose filename is the interface name\n"
+                            "  followed by `.conf'. Otherwise, INTERFACE is an interface name, with\n"
+                            "  configuration found at /etc/wireguard/INTERFACE.conf. It is to be readable\n"
+                            "  by wg(8)'s `setconf' sub-command, with the exception of the following additions\n"
+                            "  to the [Interface] section, which are handled by wg-quick:\n\n"
+                            "  - Address: may be specified one or more times and contains one or more\n"
+                            "    IP addresses, with an optional CIDR mask, to be set for the interface.\n"
+                            "  - DNS: an optional DNS server to use while the device is up.\n"
+                            "  - MTU: an optional MTU for the interface; if unspecified, auto-calculated.\n"
+                            "  - Table: an optional routing table to which routes will be added; if\n"
+                            "    unspecified or `auto', the default table is used. If `off', no routes\n"
+                            "    are added.\n"
+                            "  - PreUp, PostUp, PreDown, PostDown: script snippets which will be executed\n"
+                            "    by bash(1) at the corresponding phases of the link, most commonly used\n"
+                            "    to configure DNS. The string `%i' is expanded to INTERFACE.\n"
+                            "  - SaveConfig: if set to `true', the configuration is saved from the current\n"
+                            "    state of the interface upon shutdown.\n\n"
+                            "See wg-quick(8) for more info and examples.\n")
+            self.exit_code = 1
+            return
+        if not self.is_root:
+            self.errorWrite("wg-quick: Permission denied\n" if False else
+                            f"[#] ip link add {a[1]} type wireguard\nRTNETLINK answers: Operation not permitted\n")
+            self.exit_code = 2
+            return
+        name = a[1][:-5].rsplit("/", 1)[-1] if a[1].endswith(".conf") else a[1]
+        conf = a[1] if "/" in a[1] else f"/etc/wireguard/{name}.conf"
+        if not self.fs.exists(conf):
+            self.errorWrite(f"wg-quick: `{conf}' does not exist\n")
+            self.exit_code = 1
+            return
+        if a[0] == "down":
+            self.errorWrite(f"wg-quick: `{name}' is not a WireGuard interface\n")
+            self.exit_code = 1
+            return
+        try:
+            txt = self.fs.file_contents(conf).decode("utf-8", "replace")
+        except Exception:
+            txt = ""
+        ep = re.search(r"^\s*Endpoint\s*=\s*(\S+)", txt, re.M | re.I)
+        host = ep.group(1).rsplit(":", 1)[0].strip("[]") if ep else ""
+        self.errorWrite(f"[#] ip link add {name} type wireguard\n[#] wg setconf {name} /dev/fd/63\n")
+        if host and not re.fullmatch(r"[\d.]+|[0-9a-fA-F:]+", host):  # no DNS out of this subnet (egress 80/443 only)
+            self._lines = [f"Temporary failure in name resolution: `{ep.group(1)}'. Trying again in {x:.2f} seconds...\n"
+                           for x in (1.0, 1.2, 1.44, 1.73, 2.07, 2.49, 2.99, 3.58, 4.3, 5.16)]
+            self._name, self._ep = name, ep.group(1)
+            self._step()
+            return True
+        self.errorWrite(f"[#] ip link delete dev {name}\n")
+        self.exit_code = 1
+
+    def _step(self):
+        if self._lines:
+            ln = self._lines.pop(0)
+            self.errorWrite(ln)
+            self.callLater(float(ln.rsplit(" in ", 1)[1].split()[0]), self._step)
+            return
+        self.errorWrite(f"Name or service not known: `{self._ep}'\nConfiguration parsing error\n[#] ip link delete dev {self._name}\n")
+        self.exit(1)
+
+
+for _p in ("/usr/bin/wg", "wg"):
+    commands[_p] = Command_wg
+for _p in ("/usr/bin/wg-quick", "wg-quick"):
+    commands[_p] = Command_wg_quick

@@ -157,3 +157,23 @@ Fixes:
 
 ## Round 8b (2026-12-10 afternoon)
 - `local` was a global assignment (f() { local d=x; }; f; echo $d -> x). New patches/local_scope.py: _call_function pushes a frame, `local` saves the caller value, function end restores/unsets. Found while replaying a Go-based emulation detector (92.118.39.x) and the "Flutter" dropper (dl.sh uses local inside functions).
+
+## Round 9: blind audit #6 (2026-12-10, audit run by the owner, verdict 3% trust)
+Three parallel agents (shell / filesystem / logs+system), each with its own files; notes folded in here.
+- shell: process substitution `<( )`/`>( )` (/dev/fd/63..), `time` as a keyword (`time ( .. )`, `{ ..; }`, -p,
+  TIMEFORMAT), whole line parsed before anything runs (bash error tokens), full bash 5.2 arithmetic (`(( ))`, `let`,
+  `for ((;;))`), `$'..'`, `$(< f)`, assoc/indexed arrays + mapfile, `set -e/-u`, `declare -i/-l/-u`, `read -t/-a/-n/-d`,
+  `;&`/`;;&`, any compound function body, $LINENO, coproc stub (new patches/hh_r9.py + shell_r9.py).
+- filesystem: one view for ls/find/du/stat/python (new fsview.py): borg repos 2254 files / 0.95 TB everywhere, du+df
+  agree; python os.stat = real stat_result (3.11 repr, _ns, blocks); birth <= mtime <= ctime, tools agree to the ns;
+  every .gz passes gzip -t, dpkg.status.N.gz real; rsyncd.log totals = tree sum; xz-utils + dmidecode installed
+  (xz/xzcat commands); process table fills the PID gap with kworkers + stock Debian services; /etc/issue.net present.
+- logs/system: `last`/journal rebuilt from Cowrie's own logs (every earlier login of the visitor's IP, real source
+  ports); journalctl --since/--until/-r/-n/-o/_UID/_COMM/-p/--list-boots/-b correct (stale cache fixed); `sshd -T`
+  computed from sshd_config (+Include) over OpenSSH 9.2 defaults; one kernel story: image shipped 6.1.0-32, root
+  upgraded to 6.1.0-46 on 2026-10-21 03:07 + reboot (uname, /proc/version, dmesg, /boot, grub, dpkg, apt agree);
+  bait re-dated (AWS profile `backup-s3` eu-west-1 2025-03, wireguard-tools really installed 2025-06, no midnight mtimes).
+- own traces: `hp-reset-own` (tools/hp-reset-own.py) wipes per-IP persisted files + shell history for our own IPs and
+  sets var/lib/cowrie/own-cutoff; sysextra hides our own logins before that cutoff. Run it before every blind audit.
+- known limits: coproc has no real pipes; sparse indexed arrays; `select`/`read -n 1` wait for a whole line; sudofix
+  `du` counts dirs as 4096; sysextra caps segment reads at 2 MB.

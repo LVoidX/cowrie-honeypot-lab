@@ -38,7 +38,7 @@ from cowrie.shell.fs import (A_CONTENTS, A_NAME, A_TARGET, A_TYPE, T_CHR, T_DIR,
 
 MISS = object()
 LINK = 0o120777
-KERNEL_FALLBACK = ("6.1.0-21-amd64", "#1 SMP PREEMPT_DYNAMIC Debian 6.1.90-1 (2024-05-03)")
+KERNEL_FALLBACK = ("6.1.0-46-amd64", "#1 SMP PREEMPT_DYNAMIC Debian 6.1.172-1 (2026-10-08)")  # = sysextra
 TTY = "/dev/pts/0"
 # namespace inodes of the initial namespaces (Linux 6.1)
 NS = [("cgroup", 4026531835), ("ipc", 4026531839), ("mnt", 4026531841), ("net", 4026531840), ("pid", 4026531836),
@@ -127,10 +127,11 @@ def wtmp_records(p, now):
     krel = CowrieConfig.get("shell", "kernel_version", fallback=KERNEL_FALLBACK[0])
     out = []
     for k, (bs, be) in enumerate(v.H.boots):
-        out.append((bs, _ut(2, 0, "~", "~~", "reboot", krel, bs)))
-        out.append((bs + 11.2, _ut(1, 53, "~", "~~", "runlevel", krel, bs + 11.2)))
+        kr = krel if k == len(v.H.boots) - 1 else getattr(sx, "KERNEL_OLD", (krel,))[0]  # kernel upgraded 2026-10-21
+        out.append((bs, _ut(2, 0, "~", "~~", "reboot", kr, bs)))
+        out.append((bs + 11.2, _ut(1, 53, "~", "~~", "runlevel", kr, bs + 11.2)))
         if be is not None:
-            out.append((be - 1.1, _ut(1, 48, "~", "~~", "shutdown", krel, be - 1.1)))
+            out.append((be - 1.1, _ut(1, 48, "~", "~~", "shutdown", kr, be - 1.1)))
     for st, en, user, tty, host, pid in v.wtmp():
         line = tty if tty != "notty" else "ssh:notty"
         uid_ = line[-4:] if line.startswith("pts/") else "ssh"
@@ -657,7 +658,7 @@ EXTRA = r'''
 # ---------------------------------------------------------------- round 8: /proc, /sys, borg logs and repos
 import time as _time
 
-TOPFILES = ("loadavg", "stat", "cmdline", "swaps", "diskstats")
+TOPFILES = ("loadavg", "stat", "cmdline", "swaps", "diskstats", "version")
 NETFILES = ("dev", "tcp", "tcp6", "udp", "udp6", "unix", "route", "if_inet6", "snmp", "netstat", "sockstat", "arp")
 FILES += [("arch_status", 0o444), ("autogroup", 0o644), ("auxv", 0o400), ("clear_refs", 0o200),
           ("coredump_filter", 0o644), ("cpu_resctrl_groups", 0o444), ("cpuset", 0o444), ("gid_map", 0o644),
@@ -862,6 +863,11 @@ def _x_contents(self, p, pieces):
             return _sx().proc_stat(p)
         if pieces[1] == "cmdline":
             return (_sx().kernel_cmdline() + "\n").encode()
+        if pieces[1] == "version":  # round 9: = uname -r/-v (cowrie.cfg [shell]) and dmesg line 1
+            krel = CowrieConfig.get("shell", "kernel_version", fallback=KERNEL_FALLBACK[0])
+            kver = CowrieConfig.get("shell", "kernel_build_string", fallback=KERNEL_FALLBACK[1])
+            return (f"Linux version {krel} (debian-kernel@lists.debian.org) (gcc-12 (Debian 12.2.0-14) 12.2.0, "
+                    f"GNU ld (GNU Binutils for Debian) 2.40) {kver}\n").encode()
         if pieces[1] == "swaps":
             return b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
         if pieces[1] == "diskstats":

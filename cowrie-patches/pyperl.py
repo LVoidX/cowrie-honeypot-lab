@@ -421,12 +421,15 @@ class Host:
 
     def stat(self, p, follow=True):
         if isinstance(p, int):
-            return self._mkstat(0o20620, 0, 5, self.uid, 5, 0, time.time(), 3)
+            t = time.time()
+            ts = (int(t), int((t % 1) * 1e9))
+            return self._mkstat({"mode": 0o20620, "ino": 3, "nlink": 1, "uid": self.uid, "gid": 5, "size": 0,
+                                 "dev": 0x18, "rdev": 0x8800, "blocks": 0, "a": ts, "m": ts, "c": ts})
         ap = self._abs(p)
         r = self.r(self._r_stat, ap, follow)
         if isinstance(r, int):
             raise self.mkerr(r, p)
-        return self._mkstat(*r)
+        return self._mkstat(r)
 
     def _r_stat(self, ap, follow):
         e = self._r_reach(ap)
@@ -441,14 +444,33 @@ class Host:
         mode = n[F.A_MODE]
         if not _stat.S_IFMT(mode):
             mode |= {F.T_DIR: _stat.S_IFDIR, F.T_LINK: _stat.S_IFLNK}.get(n[F.A_TYPE], _stat.S_IFREG)
-        ino = int(hashlib.md5(ap.encode()).hexdigest()[:6], 16) + 1000
-        nlink = 2 if n[F.A_TYPE] == F.T_DIR else 1
-        return (mode, ino, nlink, n[F.A_UID], n[F.A_GID], n[F.A_SIZE] or 0, n[F.A_CTIME] or time.time(), 0x803)
+        rfs = self.cmd.protocol.fs
+        try:  # round 9: the same inode / device / links / size / times as ls, stat and find
+            from cowrie.commands import fsview
+            cp = fsview.canon(rfs, ap, follow)
+            ma, mi = fsview.dev(cp, getattr(self.cmd, "user", None) if isinstance(getattr(self.cmd, "user", None), dict) else {})
+            T = fsview.times(rfs, cp, n)
+            return {"mode": mode, "ino": fsview.ino(rfs, ap, follow), "nlink": fsview.nlink(n), "uid": n[F.A_UID],
+                    "gid": n[F.A_GID], "size": fsview.size(n), "dev": ((ma & 0xfff) << 8) | (mi & 0xff),
+                    "rdev": 0, "blocks": fsview.blocks(n), "a": T["a"], "m": T["m"], "c": T["c"]}
+        except Exception:
+            t = float(n[F.A_CTIME] or time.time())
+            ts = (int(t), 0)
+            return {"mode": mode, "ino": int(hashlib.md5(ap.encode()).hexdigest()[:6], 16) + 1000,
+                    "nlink": 2 if n[F.A_TYPE] == F.T_DIR else 1, "uid": n[F.A_UID], "gid": n[F.A_GID],
+                    "size": n[F.A_SIZE] or 0, "dev": 0x801, "rdev": 0, "blocks": -(-(n[F.A_SIZE] or 0) // 4096) * 8,
+                    "a": ts, "m": ts, "c": ts}
 
-    def _mkstat(self, mode, ino, nlink, uid, gid, size, t, dev):
+    def _mkstat(self, d):
+        """A CPython 3.11 os.stat_result: 10 tuple items (int times), float/ns times + blocks as attributes."""
         f = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime")
-        s = PE.StructSeq("os.stat_result", f, (mode, ino, dev, nlink, uid, gid, size, int(t), int(t), int(t)))
-        return s
+        a, m, c = d["a"], d["m"], d["c"]
+        extra = {"st_atime": a[0] + a[1] / 1e9, "st_mtime": m[0] + m[1] / 1e9, "st_ctime": c[0] + c[1] / 1e9,
+                 "st_atime_ns": a[0] * 10 ** 9 + a[1], "st_mtime_ns": m[0] * 10 ** 9 + m[1],
+                 "st_ctime_ns": c[0] * 10 ** 9 + c[1], "st_blocks": d["blocks"], "st_blksize": 4096,
+                 "st_rdev": d["rdev"]}
+        return PE.StructSeq("os.stat_result", f, (d["mode"], d["ino"], d["dev"], d["nlink"], d["uid"], d["gid"],
+                                                  d["size"], a[0], m[0], c[0]), extra)
 
     def access(self, p, m):
         ap = self._abs(p)
@@ -488,6 +510,30 @@ class Host:
             return [x for x in rfs.listdir(ap) if x not in (".", "..")]
         except Exception:
             return 13
+
+    def listdir_typed(self, p="."):
+        """listdir + per-entry (is_dir, is_link) in one reactor hop (os.walk/scandir on big trees)."""
+        ap = self._abs(p)
+        r = self.r(self._r_listdir_typed, ap)
+        if isinstance(r, int):
+            raise self.mkerr(r, p)
+        return r
+
+    def _r_listdir_typed(self, ap):
+        if getattr(self.cmd.protocol, "fs", None) is None:  # session went away mid-walk
+            return 5
+        names = self._r_listdir(ap)
+        if isinstance(names, int):
+            return names
+        rfs = self.cmd.protocol.fs
+        out = []
+        for nm in names:
+            full = posixpath.join(ap, nm)
+            try:
+                out.append((nm, bool(rfs.isdir(full)), bool(rfs.islink(full))))
+            except Exception:
+                out.append((nm, False, False))
+        return out
 
     def walk(self, top):
         out = []

@@ -214,7 +214,7 @@ class _Usage(Exception):
 class _E:
     """One listed file: a snapshot of what lstat/stat would say about it."""
     __slots__ = ("name", "path", "typ", "mode", "uid", "gid", "size", "mtime", "nlink", "ino", "blocks", "target",
-                 "tmode", "ttyp", "broken", "dev")
+                 "tmode", "ttyp", "broken", "dev", "mns")
 
 
 def _real_path(path: str, fsobj: Any, follow: bool = False) -> str:
@@ -261,7 +261,11 @@ def _ino(path: str, fs=None, follow: bool = False) -> int:
             path = _real_path(path, fs, follow)
         except Exception:
             pass
-    return 2 if path == "/" else 12 + zlib.crc32(path.encode("utf-8", "replace")) % 1900000
+    if path in ("/", "/srv/backup", "/boot/efi"):  # mount roots: ext4/vfat root inode
+        return 2 if path != "/boot/efi" else 1
+    if path in ("/lost+found", "/srv/backup/lost+found"):
+        return 11
+    return 12 + zlib.crc32(path.encode("utf-8", "replace")) % 1900000
 
 
 _TYPCHAR = {fs.T_DIR: "d", fs.T_LINK: "l", fs.T_BLK: "b", fs.T_CHR: "c", fs.T_SOCK: "s", fs.T_FIFO: "p", fs.T_FILE: "-"}
@@ -398,10 +402,12 @@ class Command_ls(HoneyPotCommand):
         elif tok == "sortext":
             self.sort = "ext"
         elif tok in ("timec", "timeu"):
-            pass
+            self.timesel = "c" if tok == "timec" else "a"
         elif tok == "time":
             if val not in ("atime", "access", "use", "ctime", "status", "birth", "creation", "mtime", "modification"):
                 raise self._err(f"invalid argument '{val}' for '--time'", True)
+            self.timesel = {"atime": "a", "access": "a", "use": "a", "ctime": "c", "status": "c", "birth": "b",
+                            "creation": "b"}.get(val, "m")
         elif tok == "reverse":
             self.reverse = True
         elif tok == "recursive":
@@ -579,6 +585,16 @@ class Command_ls(HoneyPotCommand):
         e.gid = src[fs.A_GID]
         e.size = int(src[fs.A_SIZE] or 0)
         e.mtime = float(src[fs.A_CTIME] or 0)
+        e.mns = None
+        sel = getattr(self, "timesel", "m")
+        if sel != "m" or self.timestyle == "full-iso":
+            try:  # round 9: the same atime/mtime/ctime/birth (+ns) as stat, find -printf and python
+                from cowrie.commands import fsview
+                T = fsview.times(self.fs, _real_path(path, self.fs, bool(follow)), src)
+                e.mtime = float(T[sel][0]) + T[sel][1] / 1e9
+                e.mns = T[sel][1]
+            except Exception:
+                pass
         if typ == "d" and isinstance(src[fs.A_CONTENTS], list):
             e.nlink = 2 + sum(1 for c in src[fs.A_CONTENTS] if c[fs.A_TYPE] == fs.T_DIR)
         else:
@@ -621,7 +637,7 @@ class Command_ls(HoneyPotCommand):
         recent = (now - SIX_MONTHS) < ts <= now
         st = self.timestyle or "locale"
         if st == "full-iso":
-            ns = (zlib.crc32(e.path.encode()) * 2654435761) % 1000000000
+            ns = e.mns if e.mns is not None else (zlib.crc32(e.path.encode()) * 2654435761) % 1000000000
             off = t.tm_gmtoff or 0
             sign = "+" if off >= 0 else "-"
             off = abs(off)
@@ -1018,6 +1034,7 @@ class Command_ls(HoneyPotCommand):
         self.classify = None
         self.color = None
         self.timestyle = None
+        self.timesel = "m"
         self.sort = "name"
         self.reverse = False
         self.recursive = False
@@ -1053,6 +1070,8 @@ class Command_ls(HoneyPotCommand):
         self.use_color = self.color == "always" or (self.color == "auto" and self.tty)
         if self.fmt is None:
             self.fmt = "cols" if self.tty else "one"
+        if self.timesel != "m" and self.fmt != "long" and self.sort == "name":
+            self.sort = "time"  # -c / -u without -l: sort by that time (GNU)
         self.line_len = self.width_opt if self.width_opt else _term_width(self)
         if self.quotemode:
             self.qmode = self.quotemode

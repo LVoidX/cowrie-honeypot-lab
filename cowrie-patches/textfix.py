@@ -241,6 +241,14 @@ class Command_tee(HoneyPotCommand):
             if a == "-":
                 continue
             p = self.fs.resolve_path(a, self.cwd)
+            try:  # round 9: tee >(cmd) -- the process substitution's pipe
+                from cowrie.shell import hh_r9 as _hh9
+                _sink = _hh9.sink_buf(self.protocol.fs, p)
+            except Exception:
+                _sink = None
+            if _sink is not None:
+                self.files.append((p, _sink))
+                continue
             if p in ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"):
                 self.files.append((p, b""))
                 continue
@@ -283,6 +291,9 @@ class Command_tee(HoneyPotCommand):
         uid = self.user["uid"]
         gid = self.user.get("gid", uid)
         for p, prev in self.files:
+            if isinstance(prev, bytearray):  # round 9: >(cmd) sink
+                prev += chunk
+                continue
             if p == "/dev/stderr":
                 self.errorWrite(chunk.decode("utf-8", "replace"))
             elif p == "/dev/stdout":
