@@ -109,7 +109,7 @@ for fn in sys.argv[1:]:
         except Exception:
             continue
         first = ts if first is None else min(first, ts)
-        if ts < day or e.get("src_ip") == "198.51.100.7":  # the owner's own tests don't count
+        if ts < day or e.get("src_ip") in ("198.51.100.7", "203.0.113.20"):  # the owner's own tests/audits don't count
             continue
         k = e.get("eventid", ""); k24[k] += 1
         if k == "cowrie.session.connect":
@@ -155,6 +155,7 @@ for fn in sys.argv[1:]:
         try:
             if time.mktime(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S")) < since: continue
         except Exception: pass
+        if e.get("src_ip") in ("198.51.100.7", "203.0.113.20"): continue  # the owner's own tests/audits + the hub
         k = e.get("eventid", ""); ev[k] += 1; ips.add(e.get("src_ip"))
         if k.startswith("cowrie.login"): pw[f'{e.get("username","")}/{e.get("password","")}'] += 1
         if k == "cowrie.login.success": ok += 1

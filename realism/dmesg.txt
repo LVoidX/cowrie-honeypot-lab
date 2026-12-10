@@ -1,39 +1,75 @@
 [    0.000000] Linux version 6.1.0-21-amd64 (debian-kernel@lists.debian.org) (gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40) #1 SMP PREEMPT_DYNAMIC Debian 6.1.90-1 (2024-05-03)
-[    0.000000] Command line: BOOT_IMAGE=/boot/vmlinuz-6.1.0-21-amd64 root=UUID=3f1c6b2e-8d4a-4f0e-9a51-2c7d1e6b9f04 ro console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0
+[    0.000000] Command line: BOOT_IMAGE=/boot/vmlinuz-6.1.0-21-amd64 root=UUID=9c2e7b41-3f6a-4d8e-a1b5-60d4f2c8e7a3 ro console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0
 [    0.000000] BIOS-provided physical RAM map:
 [    0.000000] BIOS-e820: [mem 0x0000000000000000-0x000000000009fbff] usable
 [    0.000000] BIOS-e820: [mem 0x000000000009fc00-0x000000000009ffff] reserved
 [    0.000000] BIOS-e820: [mem 0x00000000000f0000-0x00000000000fffff] reserved
-[    0.000000] BIOS-e820: [mem 0x0000000000100000-0x00000000bffdafff] usable
-[    0.000000] BIOS-e820: [mem 0x00000000bffdb000-0x00000000bfffffff] reserved
-[    0.000000] BIOS-e820: [mem 0x0000000100000000-0x000000013fffffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000000100000-0x000000007ffdbfff] usable
+[    0.000000] BIOS-e820: [mem 0x000000007ffdc000-0x000000007fffffff] reserved
+[    0.000000] BIOS-e820: [mem 0x00000000b0000000-0x00000000bfffffff] reserved
+[    0.000000] BIOS-e820: [mem 0x00000000fed1c000-0x00000000fed1ffff] reserved
+[    0.000000] BIOS-e820: [mem 0x00000000feffc000-0x00000000feffffff] reserved
+[    0.000000] BIOS-e820: [mem 0x00000000fffc0000-0x00000000ffffffff] reserved
+[    0.000000] BIOS-e820: [mem 0x0000000100000000-0x000000010fffffff] usable
 [    0.000000] NX (Execute Disable) protection: active
 [    0.000000] SMBIOS 2.8 present.
-[    0.000000] DMI: QEMU Standard PC (i440FX + PIIX, 1996), BIOS 1.16.2-debian-1.16.2-1 04/01/2014
+[    0.000000] DMI: QEMU Standard PC (Q35 + ICH9, 2009), BIOS 1.16.2-debian-1.16.2-1 04/01/2014
 [    0.000000] Hypervisor detected: KVM
 [    0.000000] kvm-clock: Using msrs 4b564d01 and 4b564d00
-[    0.000001] kvm-clock: using sched offset of 5873192034 cycles
+[    0.000001] kvm-clock: using sched offset of 6120577311 cycles
 [    0.000004] clocksource: kvm-clock: mask: 0xffffffffffffffff max_cycles: 0x1cd42e4dffb, max_idle_ns: 881590591483 ns
-[    0.003621] tsc: Detected 2445.406 MHz processor
-[    0.014318] Memory: 4011532K/4193772K available (14342K kernel code, 2331K rwdata, 9056K rodata, 2796K init, 17384K bss, 181980K reserved, 0K cma-reserved)
-[    0.016502] SLUB: HiAlign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1
-[    0.031894] smp: Bringing up secondary CPUs ...
-[    0.032571] smp: Brought up 1 node, 2 CPUs
-[    0.240117] PCI: Using configuration type 1 for base access
-[    0.412843] virtio-pci 0000:00:03.0: virtio_pci: leaving for legacy driver
-[    0.583210] Freeing unused kernel image (initmem) memory: 2796K
-[    0.583944] Run /init as init process
-[    0.832590] scsi host0: Virtio SCSI HBA
-[    0.841227] scsi 0:0:0:0: Direct-Access     QEMU     QEMU HARDDISK    2.5+ PQ: 0 ANSI: 5
-[    0.856301] sd 0:0:0:0: [sda] 104857600 512-byte logical blocks: (53.7 GB/50.0 GiB)
-[    0.856719] sd 0:0:0:0: [sda] Write Protect is off
-[    0.871002]  sda: sda1 sda14 sda15
-[    0.873215] sd 0:0:0:0: [sda] Attached SCSI disk
-[    1.204715] EXT4-fs (sda1): mounted filesystem with ordered data mode. Quota mode: none.
-[    1.493318] systemd[1]: systemd 252.22-1~deb12u1 running in system mode (+PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified)
-[    1.493325] systemd[1]: Detected virtualization kvm.
-[    1.493330] systemd[1]: Detected architecture x86-64.
-[    1.497841] systemd[1]: Hostname set to <bkp-node-04>.
-[    1.912406] EXT4-fs (sda1): re-mounted. Quota mode: none.
-[    2.318074] virtio_net virtio1 ens3: renamed from eth0
-[    2.904561] audit: type=1400 audit(1793761922.812:2): apparmor="STATUS" operation="profile_load" profile="unconfined" name="lsb_release" pid=231 comm="apparmor_parser"
+[    0.004215] tsc: Detected 2294.684 MHz processor
+[    0.012507] ACPI: Early table checksum verification disabled
+[    0.012566] ACPI: RSDP 0x00000000000F5A50 000014 (v00 BOCHS )
+[    0.012681] ACPI: MCFG 0x000000007FFE2384 00003C (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+[    0.019310] Memory: 3978312K/4193772K available (14342K kernel code, 2331K rwdata, 9056K rodata, 2796K init, 17384K bss, 215200K reserved, 0K cma-reserved)
+[    0.021904] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1
+[    0.034112] smp: Bringing up secondary CPUs ...
+[    0.034871] x86: Booting SMP configuration:
+[    0.034873] .... node  #0, CPUs:      #1
+[    0.035920] smp: Brought up 1 node, 2 CPUs
+[    0.035922] smpboot: Max logical packages: 2
+[    0.035924] smpboot: Total of 2 processors activated (9178.73 BogoMIPS)
+[    0.209554] PCI: MMCONFIG for domain 0000 [bus 00-ff] at [mem 0xb0000000-0xbfffffff] (base 0xb0000000)
+[    0.229871] PCI: Using configuration type 1 for base access
+[    0.301446] pci 0000:00:1f.0: quirk: [io  0x0600-0x067f] claimed by ICH6 ACPI/GPIO/TCO
+[    0.388217] clocksource: Switched to clocksource kvm-clock
+[    0.512003] Freeing unused kernel image (initmem) memory: 2796K
+[    0.512780] Run /init as init process
+[    0.719832] ahci 0000:00:1f.2: AHCI 0001.0000 32 slots 2 ports 1.5 Gbps 0x3 impl SATA mode
+[    0.721106] scsi host0: ahci
+[    0.721561] scsi host1: ahci
+[    0.722014] ata1: SATA max UDMA/133 abar m4096@0xfea1a000 port 0xfea1a100 irq 41
+[    0.722330] ata2: SATA max UDMA/133 abar m4096@0xfea1a000 port 0xfea1a180 irq 41
+[    0.791118] scsi host2: Virtio SCSI HBA
+[    0.797542] scsi 2:0:0:0: Direct-Access     QEMU     QEMU HARDDISK    2.5+ PQ: 0 ANSI: 5
+[    0.798810] scsi 2:0:0:1: Direct-Access     QEMU     QEMU HARDDISK    2.5+ PQ: 0 ANSI: 5
+[    0.812906] sd 2:0:0:0: Power-on or device reset occurred
+[    0.813221] sd 2:0:0:1: Power-on or device reset occurred
+[    0.813590] sd 2:0:0:0: [sda] 104857600 512-byte logical blocks: (53.7 GB/50.0 GiB)
+[    0.813611] sd 2:0:0:0: [sda] Write Protect is off
+[    0.813640] sd 2:0:0:0: [sda] Mode Sense: 63 00 00 08
+[    0.813702] sd 2:0:0:0: [sda] Write cache: enabled, read cache: enabled, doesn't support DPO or FUA
+[    0.814032] sd 2:0:0:1: [sdb] 3907029168 512-byte logical blocks: (2.00 TB/1.82 TiB)
+[    0.814055] sd 2:0:0:1: [sdb] Write Protect is off
+[    0.814081] sd 2:0:0:1: [sdb] Mode Sense: 63 00 00 08
+[    0.814140] sd 2:0:0:1: [sdb] Write cache: enabled, read cache: enabled, doesn't support DPO or FUA
+[    0.831207]  sda: sda1 sda14 sda15
+[    0.831944] sd 2:0:0:0: [sda] Attached SCSI disk
+[    0.835468]  sdb: sdb1
+[    0.836017] sd 2:0:0:1: [sdb] Attached SCSI disk
+[    0.990213] ata1: SATA link down (SStatus 0 SControl 300)
+[    0.990518] ata2: SATA link down (SStatus 0 SControl 300)
+[    1.214330] EXT4-fs (sda1): mounted filesystem with ordered data mode. Quota mode: none.
+[    3.051227] Not activating Mandatory Access Control as /sbin/tomoyo-init does not exist.
+[    3.602281] EXT4-fs (sda1): re-mounted. Quota mode: none.
+[    4.204518] input: Power Button as /devices/LNXSYSTM:00/LNXPWRBN:00/input/input0
+[    4.231906] ACPI: button: Power Button [PWRF]
+[    4.389002] RAPL PMU: API unit is 2^-32 Joules, 0 fixed counters, 10737418240 ms ovfl timer
+[    4.402117] cryptd: max_cpu_qlen set to 1000
+[    4.441870] AVX2 version of gcm_enc/dec engaged.
+[    4.442031] AES CTR mode by8 optimization enabled
+[    4.911674] FAT-fs (sda15): Volume was not properly unmounted. Some data may be corrupt. Please run fsck.
+[    5.303315] EXT4-fs (sdb1): mounted filesystem with ordered data mode. Quota mode: none.
+[    5.504426] audit: type=1400 audit(1793761925.484:2): apparmor="STATUS" operation="profile_load" profile="unconfined" name="lsb_release" pid=331 comm="apparmor_parser"
+[    6.118215] NET: Registered PF_PACKET protocol family

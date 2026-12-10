@@ -53,6 +53,55 @@ def _table(user):
     return out
 
 
+# per-mount identity shared by df -i, stat -f, stat %d/%D/%m and mountpoint (round 8)
+INODES = {"/": (3268608, 97412), "/srv/backup": (122093568, 41873), "/boot/efi": (0, 0), "/run": (101369, 812),
+          "/dev": (498889, 452), "/run/lock": (101369, 3), "/dev/shm": (506840, 1)}
+DEVNO = {"/": (8, 1), "/srv/backup": (8, 17), "/boot/efi": (8, 15), "/dev": (0, 5), "/run": (0, 24), "/dev/shm": (0, 25),
+         "/run/lock": (0, 26), "/proc": (0, 22), "/sys": (0, 21), "/dev/pts": (0, 23), "/run/user": (0, 41)}
+FSTYPE = {"ext4": ("ext2/ext3", 0xEF53), "vfat": ("msdos", 0x4D44), "tmpfs": ("tmpfs", 0x01021994),
+          "devtmpfs": ("tmpfs", 0x01021994), "proc": ("proc", 0x9FA0), "sysfs": ("sysfs", 0x62656572),
+          "devpts": ("devpts", 0x1CD1)}
+VIRT_MOUNTS = {"/proc": "proc", "/sys": "sysfs", "/dev/pts": "devpts"}
+
+
+def mount_of(path: str, user=None):
+    """(source, target, fstype, size_k, used_k, avail_k, opts) of the mount holding path."""
+    path = "/" + path.strip("/") if path != "/" else "/"
+    for t, typ in VIRT_MOUNTS.items():
+        if path == t or path.startswith(t + "/"):
+            return (typ, t, typ, 0, 0, 0, "rw")
+    rows = _table(user or {})
+    return max((r for r in rows if path == r[1] or path.startswith(r[1].rstrip("/") + "/")), key=lambda r: len(r[1]))
+
+
+def devno(target: str):
+    if target.startswith("/run/user/"):
+        return DEVNO["/run/user"]
+    return DEVNO.get(target, (0, 30))
+
+
+def inodes(target: str, fstype: str, size_k: int):
+    if target in INODES:
+        return INODES[target]
+    if target.startswith("/run/user/"):
+        return (101368, 4)
+    return (0, 0) if fstype in ("proc", "sysfs", "devpts") else (max(1, size_k // 4), 1)
+
+
+def statfs(path: str, user=None, host: str = "") -> dict:
+    src, tgt, t, size, used, avail, _o = mount_of(path, user)
+    bs = 4096 if t != "vfat" else 512
+    ino, iu = inodes(tgt, t, size)
+    name, magic = FSTYPE.get(t, (t, 0))
+    import hashlib
+    fsid = hashlib.md5(f"fsid:{host}:{tgt}".encode()).hexdigest()[:16] if t in ("ext4", "vfat") else "0" * 16
+    k = 1024 // bs if bs < 1024 else 1
+    div = bs // 1024 if bs >= 1024 else 1
+    return {"target": tgt, "type": name, "magic": magic, "bsize": bs, "blocks": size * k // div,
+            "bfree": (size - used) * k // div, "bavail": avail * k // div, "files": ino, "ffree": ino - iu,
+            "fsid": fsid, "namelen": 255 if t != "vfat" else 1530}
+
+
 def _human(k, si=False):
     b = float(k) * K
     base = 1000.0 if si else 1024.0
@@ -72,7 +121,7 @@ def _human(k, si=False):
 
 class Command_df(HoneyPotCommand):
     def call(self):
-        human = si = typ = inodes = total = False
+        human = si = typ = want_i = total = False
         only_t = []
         paths = []
         args = list(self.args)
@@ -85,7 +134,7 @@ class Command_df(HoneyPotCommand):
             elif a in ("-T", "--print-type"):
                 typ = True
             elif a in ("-i", "--inodes"):
-                inodes = True
+                want_i = True
             elif a in ("--total",):
                 total = True
             elif a in ("-k", "-P", "--portability", "-a", "--all", "-l", "--local", "-x"):
@@ -107,7 +156,7 @@ class Command_df(HoneyPotCommand):
                     elif ch == "T":
                         typ = True
                     elif ch == "i":
-                        inodes = True
+                        want_i = True
                     elif ch == "H":
                         si = True
                     elif ch in "kPalx":
@@ -134,7 +183,7 @@ class Command_df(HoneyPotCommand):
         if only_t:
             rows = [r for r in rows if r[2] in only_t]
         hdr = ["Filesystem"] + (["Type"] if typ else [])
-        if inodes:
+        if want_i:
             hdr += ["Inodes", "IUsed", "IFree", "IUse%"]
         else:
             hdr += ["Size" if (human or si) else "1K-blocks", "Used", "Avail" if (human or si) else "Available", "Use%"]
@@ -143,14 +192,8 @@ class Command_df(HoneyPotCommand):
         tot = [0, 0, 0]
         for src, tgt, t, size, used, avail, _ in rows:
             line = [src] + ([t] if typ else [])
-            if inodes:
-                ino = size // 16 if t == "ext4" else (size // 4 or 1)
-                # audit 12-10: used//40 gave 28M inodes on /srv/backup, impossible for a Borg store (a few
-                # thousand ~500 MB segment files + www01's rsync tree). Realistic counts per mount instead.
-                iu = {"/": 97412, "/srv/backup": 41873, "/boot/efi": 0, "/run": 812, "/dev": 452,
-                      "/run/lock": 3}.get(tgt, 1 if t == "tmpfs" else 0)
-                if t == "vfat":
-                    ino = iu = 0
+            if want_i:
+                ino, iu = inodes(tgt, t, size)  # = stat -f
                 line += [str(ino), str(iu), str(ino - iu), f"{-(-iu * 100 // ino)}%" if ino else "-"]
             else:
                 tot = [tot[0] + size, tot[1] + used, tot[2] + avail]
@@ -160,7 +203,7 @@ class Command_df(HoneyPotCommand):
                 else:
                     line += [str(size), str(used), str(avail), pct]
             lines.append(line + [tgt])
-        if total and not inodes:
+        if total and not want_i:
             pct = f"{-(-tot[1] * 100 // (tot[1] + tot[2]))}%"
             f = (lambda v: _human(v, si)) if (human or si) else str
             lines.append(["total"] + (["-"] if typ else []) + [f(tot[0]), f(tot[1]), f(tot[2]), pct, "-"])

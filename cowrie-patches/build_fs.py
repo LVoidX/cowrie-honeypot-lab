@@ -417,7 +417,7 @@ EXTRA_PKGS = ["borgbackup", "python3-msgpack", "python3-packaging", "python3-pyf
               "qemu-guest-agent", "readline-common", "logrotate", "man-db", "systemd-timesyncd", "dbus",
               "systemd", "systemd-sysv", "libpam-systemd", "ifupdown", "isc-dhcp-client", "grub-pc", "grub-efi-amd64",
               "curl", "ca-certificates", "htop", "tmux", "lsof", "netcat-openbsd", "dnsutils", "bash-completion",
-              "e2fsprogs", "parted", "xfsprogs", "smartmontools", "apt-listchanges", "needrestart", "pigz", "zstd"]
+              "e2fsprogs", "parted", "xfsprogs", "smartmontools", "apt-listchanges", "needrestart", "pigz", "zstd", "openssl"]
 debs = sorted(os.listdir(f"{FETCH}/debs"))
 names = {d.split("_")[0] for d in debs} | set(EXTRA_PKGS)
 stanzas = {}
@@ -430,6 +430,37 @@ for arch in ("amd64", "all"):
 keep = ("Package", "Priority", "Section", "Installed-Size", "Maintainer", "Architecture", "Multi-Arch", "Source",
         "Version", "Replaces", "Provides", "Depends", "Pre-Depends", "Recommends", "Suggests", "Breaks", "Conflicts",
         "Description", "Homepage")
+# round 8: what dpkg itself knows about each installed package (.list, md5sums, conffiles), from the real .debs
+import io, tarfile
+def _deb_tar(deb, what):
+    r = subprocess.run(["dpkg-deb", what, deb], capture_output=True)
+    return tarfile.open(fileobj=io.BytesIO(r.stdout)) if r.returncode == 0 else None
+DEBINFO = {}
+_debfile = {d.split("_")[0]: d for d in debs}
+for name in sorted(stanzas):
+    if name not in _debfile:
+        continue
+    deb = f"{FETCH}/debs/{_debfile[name]}"
+    ctl, data = _deb_tar(deb, "--ctrl-tarfile"), _deb_tar(deb, "--fsys-tarfile")
+    if ctl is None or data is None:
+        continue
+    cf = {}
+    for m in ctl.getmembers():
+        if m.isfile() and os.path.basename(m.name) in ("md5sums", "conffiles"):
+            cf[os.path.basename(m.name)] = ctl.extractfile(m).read().decode("utf-8", "replace")
+    members = []
+    for m in data.getmembers():
+        pth = m.name[1:] if m.name.startswith("./") else "/" + m.name
+        pth = pth.rstrip("/") or "/."
+        members.append((pth, m))
+    conff = [c for c in cf.get("conffiles", "").split("\n") if c.startswith("/")]
+    cmd5 = {}
+    for pth, m in members:
+        if pth in conff and m.isfile():
+            cmd5[pth] = hashlib.md5(data.extractfile(m).read()).hexdigest()
+    DEBINFO[name] = {"members": members, "md5sums": cf.get("md5sums", ""), "conffiles": conff, "cmd5": cmd5}
+print("dpkg info from .debs:", len(DEBINFO))
+
 out = []
 for name in sorted(stanzas):
     fields, cur = {}, None
@@ -440,7 +471,11 @@ for name in sorted(stanzas):
             cur, v = line.split(":", 1)
             fields[cur] = v.strip()
     lines = [f"Package: {name}", "Status: install ok installed"]
-    lines += [f"{k}: {fields[k]}" for k in keep[1:] if k in fields]
+    lines += [f"{k}: {fields[k]}" for k in keep[1:] if k in fields and k not in ("Description", "Homepage")]
+    di = DEBINFO.get(name)
+    if di and di["conffiles"]:
+        lines.append("Conffiles:\n" + "\n".join(f" {c} {di['cmd5'].get(c, '')}" for c in di["conffiles"]))
+    lines += [f"{k}: {fields[k]}" for k in ("Description", "Homepage") if k in fields]
     out.append("\n".join(lines))
 kpkg = f"""Package: linux-image-{KVER}
 Status: install ok installed
@@ -458,6 +493,77 @@ Description: Linux 6.1 for 64-bit PCs (signed)"""
 out.append(kpkg)
 put("/var/lib/dpkg/status", "\n\n".join(out) + "\n\n", t=ts("2026-10-20 06:25:41"))
 print("dpkg status packages:", len(out))
+
+# round 8: /var/lib/dpkg/info/<pkg>.list/.md5sums/.conffiles (dpkg -L/-S/-V read them) + package files the image lacked
+def lookup(path, depth=0):
+    n = fsroot
+    parts = [p for p in path.strip("/").split("/") if p]
+    for i, part in enumerate(parts):
+        if n is None or n[A_TYPE] != T_DIR:
+            return None
+        m = [c for c in n[A_CONTENTS] if c[A_NAME] == part]
+        if not m:
+            return None
+        n = m[0]
+        if n[A_TYPE] == T_LINK and (i < len(parts) - 1) and depth < 8:
+            tgt = n[A_TARGET] if n[A_TARGET].startswith("/") else "/" + "/".join(parts[:i] + [n[A_TARGET]])
+            n = lookup(os.path.normpath(tgt), depth + 1)
+    return n
+_pinfo = {}
+for name in sorted(stanzas):
+    f_ = dict(re.findall(r"^([A-Za-z-]+): (.*)$", stanzas[name], re.M))
+    _pinfo[name] = f"{name}:amd64" if f_.get("Multi-Arch") == "same" and f_.get("Architecture") != "all" else name
+_nodeb = {n for n in _pinfo if n not in DEBINFO}
+_cont = {n: [] for n in _nodeb}
+for arch in ("amd64", "all"):
+    with gzip.open(f"{FETCH}/Contents-{arch}.gz", "rt", errors="replace") as f:
+        for line in f:
+            pth, _, pk = line.rstrip("\n").rpartition(" ")
+            for q in pk.split(","):
+                q = q.rsplit("/", 1)[-1]
+                if q in _cont:
+                    _cont[q].append("/" + pth.strip())
+INFO = "/var/lib/dpkg/info"
+infodir = mkdir(INFO)
+infodir[A_CONTENTS][:] = [c for c in infodir[A_CONTENTS] if c[A_NAME].rsplit(".", 1)[0] in _pinfo.values()
+                          or c[A_NAME] == "format"]
+added = 0
+for name, fname in sorted(_pinfo.items()):
+    t = IMAGE + rnd("dpkg-info:" + name).randint(0, 1500)
+    di = DEBINFO.get(name)
+    if di:
+        lst = ["/."] + [p for p, _m in di["members"] if p != "/."]
+        sums = di["md5sums"]
+        for p, m in di["members"]:
+            if p == "/." or lookup(p) is not None:
+                continue
+            mode = m.mode & 0o7777
+            if m.isdir():
+                mkdir(p, uid=m.uid, gid=m.gid, mode=mode, t=int(m.mtime))
+            elif m.issym():
+                link(p, m.linkname, t=int(m.mtime))
+            elif (m.isfile() or m.islnk()) and os.path.isfile(SRC + p):
+                put(p, uid=m.uid, gid=m.gid, mode=mode, t=int(m.mtime), src=SRC + p)
+            else:
+                continue
+            added += 1
+    else:
+        files = sorted(set(_cont.get(name, [])))
+        dirs = set()
+        for p in files:
+            d = os.path.dirname(p)
+            while d not in ("/", ""):
+                dirs.add(d)
+                d = os.path.dirname(d)
+        lst = ["/."] + sorted(dirs | set(files))
+        sums = "".join(f"{hashlib.md5(('pkgfile:' + name + p).encode()).hexdigest()}  {p[1:]}\n" for p in files
+                       if not p.startswith("/etc/"))
+    put(f"{INFO}/{fname}.list", "\n".join(lst) + "\n", t=t)
+    if sums:
+        put(f"{INFO}/{fname}.md5sums", sums, t=t)
+    if di and di["conffiles"]:
+        put(f"{INFO}/{fname}.conffiles", "\n".join(di["conffiles"]) + "\n", t=t)
+print("dpkg info lists:", len(_pinfo), "files added from .debs:", added)
 
 # ---------------------------------------------------------------- 5. the persona (BorgBackup repository server)
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "persona.py")).read())

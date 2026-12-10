@@ -946,9 +946,9 @@ class Command_ls(HoneyPotCommand):
         kids = node[fs.A_CONTENTS] if node is not None and isinstance(node[fs.A_CONTENTS], list) else []
         ents = []
         if self.all == 2:
-            d = self._mk(".", path, False)
+            d = self._mk(".", path, True)  # . and .. are directories, never the symlink on the way (/proc/self/fd/..)
             parent = posixpath.dirname(path.rstrip("/")) or "/"
-            dd = self._mk("..", parent, False)
+            dd = self._mk("..", parent, True)
             if d is not None:
                 d.ino = _ino(path, self.fs, follow=True)
                 ents.append(d)
@@ -1078,6 +1078,8 @@ class Command_ls(HoneyPotCommand):
                 continue
             follow_cmd = self.deref in ("L", "H") or (self.fmt != "long" and not self.classify and not self.dironly)
             follow_cmd = follow_cmd and not self.dironly if self.deref != "L" else True
+            if arg.endswith("/") or arg.endswith("/."):
+                follow_cmd = True  # "link/" names the directory the link points to
             if node[fs.A_TYPE] == fs.T_LINK and follow_cmd:
                 if self.fs.getfile(path) is None:
                     self.errorWrite(f"{self.prog}: cannot access '{arg}': No such file or directory\n")
@@ -1219,6 +1221,19 @@ def _build_procs(cmd: HoneyPotCommand, self_args: str) -> tuple[list, dict]:
         if args.startswith("sshd: /usr/sbin/sshd"):
             listener = pid
         procs.append(d)
+    try:  # backup jobs running right now (offsite-sync, borg compact/check, borg serve sessions) = ss/journal (round 8)
+        from cowrie.commands import sysextra as _sx
+        for j in _sx.running_jobs(cmd.protocol, now):
+            rss = int(j["rss"])
+            el = max(0.0, now - j["start"])
+            busy = 0.35 if ("aws" in j["args"] or "python3" in j["args"]) else 0.002
+            procs.append(_proc(pid=j["pid"], ppid=j["ppid"], user=j["user"], uid=j["uid"], stat=j["stat"], vsz=int(j["vsz"]),
+                               rss=rss, time=int(el * busy), start=j["start"], args=j["args"],
+                               cpu=round(min(99.0, busy * 100), 1), mem=rss / MEM_TOTAL_KB * 100,
+                               pgid=j["ppid"] if j["ppid"] > 454 else j["pid"], sid=j["ppid"] if j["ppid"] > 454 else j["pid"],
+                               ni=19 if "N" in j["stat"] else 0, nlwp=7 if j["stat"].endswith("l") else 1))
+    except Exception:
+        pass
     lp = int(getattr(cmd.protocol, "login_pid", 20000))
     login_user = _login_user(cmd)
     luid = int(getattr(cmd.protocol.user, "uid", cmd.user.get("uid", 0)))

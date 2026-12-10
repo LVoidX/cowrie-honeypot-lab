@@ -84,10 +84,13 @@ sudo -u cowrie cowrie-env/bin/python patches/cut_chars.py
 sudo -u cowrie cowrie-env/bin/python patches/proc_dynamic.py  # /proc/self + /proc/$$ + session pids, kernel/random/boot_id
 sudo -u cowrie cowrie-env/bin/python patches/grep_fix.py  # GNU grep 3.8 clone (-v/-n/-o/-r/-A.., BRE/ERE), egrep/fgrep/rgrep
 sudo -u cowrie cowrie-env/bin/python patches/relink.py  # relative symlinks (mkfs.ext4 -> mke2fs) resolve
-for m in shellbits fmtcmds sysextra dfmount sudofix fileident mawk textfix binstubs; do  # binstubs: every /usr/bin + /usr/sbin program
+# round 8 (shell): brace expansion, arrays, ${x^^}-style operators, [[ ]], $-, cmd &, PIPESTATUS/pipefail, persistent
+# history, UTF-8 input (hh_shell.py helpers + shell_r8.py edits to bashparse/honeypot/protocol), r8cmds builtins
+install -o cowrie -g cowrie -m 644 patches/hh_shell.py src/cowrie/shell/hh_shell.py
+sudo -u cowrie cowrie-env/bin/python patches/shell_r8.py
+for m in shellbits fmtcmds sysextra dfmount sudofix fileident mawk textfix binstubs devices killfix persist pyeval perleval pyperl r8cmds; do  # binstubs: every /usr/bin + /usr/sbin program
   install -o cowrie -g cowrie -m 644 patches/$m.py src/cowrie/commands/$m.py
-  grep -q "\"$m\"" src/cowrie/commands/__init__.py ||     sed -i "s/^    \"netfw\",/    \"$m\",  # lab realism patch
-    \"netfw\",/" src/cowrie/commands/__init__.py
+  grep -q "\"$m\"" src/cowrie/commands/__init__.py || sed -i "s/^    \"netfw\",/    \"$m\",  # lab realism patch\n    \"netfw\",/" src/cowrie/commands/__init__.py
 done
 # ifconfig/ip: link-local address derived from the MAC (EUI-64, fe80::) instead of a random "fexx::"
 sudo -u cowrie cowrie-env/bin/python - <<'PY'
@@ -108,7 +111,10 @@ sed -i 's|^commands\["/sbin/ifconfig"\] = Command_ifconfig$|# commands["/sbin/if
 grep -q '^processes = ' etc/cowrie.cfg || sed -i 's|^\[shell\]$|[shell]\nprocesses = /home/cowrie/cowrie/realism/processes.json|' etc/cowrie.cfg
 grep -q '^boot_epoch = ' etc/cowrie.cfg || sed -i 's|^\[honeypot\]$|[honeypot]\nboot_epoch = 1792552320|' etc/cowrie.cfg
 grep -q '^session_cpu_limit = ' etc/cowrie.cfg || sed -i 's|^\[honeypot\]$|[honeypot]\nsession_cpu_limit = 30|' etc/cowrie.cfg  # round 7: journal pipes cost ~1 s each
-sudo -u cowrie env PYTHONPATH=src cowrie-env/bin/python -c "import cowrie.shell.honeypot, cowrie.shell.protocol, cowrie.commands.base, cowrie.commands.coreutils_extra, cowrie.commands.netfw, cowrie.commands.shellbits, cowrie.commands.fmtcmds, cowrie.commands.sysextra, cowrie.commands.dfmount, cowrie.commands.sudofix, cowrie.commands.fileident, cowrie.commands.mawk, cowrie.commands.textfix, cowrie.commands.binstubs, cowrie.commands.which, cowrie.commands.ps; print('imports ok')"
+# round 8: SSH banner = the installed openssh-server (dpkg 1:9.2p1-2+deb12u10, ssh -V); top shares uptime's load average
+sed -i 's/^version = SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u[0-9]*$/version = SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u10/' etc/cowrie.cfg
+[ -f src/cowrie/commands/top.py ] && install -o cowrie -g cowrie -m 644 patches/top.py src/cowrie/commands/top.py
+sudo -u cowrie env PYTHONPATH=src cowrie-env/bin/python -c "import cowrie.shell.honeypot, cowrie.shell.protocol, cowrie.commands.base, cowrie.commands.coreutils_extra, cowrie.commands.netfw, cowrie.commands.shellbits, cowrie.commands.fmtcmds, cowrie.commands.sysextra, cowrie.commands.dfmount, cowrie.commands.sudofix, cowrie.commands.fileident, cowrie.commands.mawk, cowrie.commands.textfix, cowrie.commands.binstubs, cowrie.commands.devices, cowrie.commands.killfix, cowrie.commands.persist, cowrie.commands.pyeval, cowrie.commands.perleval, cowrie.commands.pyperl, cowrie.commands.r8cmds, cowrie.shell.hh_shell, cowrie.commands.which, cowrie.commands.ps; print('imports ok')"
 systemctl restart cowrie
 sleep 6
 systemctl is-active cowrie

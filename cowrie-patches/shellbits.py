@@ -626,7 +626,8 @@ class Command_declare(Base):
                 ps1 = (r"${debian_chroot:+($debian_chroot)}\[\033[01;32m\]\u@\h\[\033[00m\]:"
                        r"\[\033[01;34m\]\w\[\033[00m\]\$ ")
             sp["PS1"] = ("", ps1, False)
-        return sp
+        gone = getattr(self.shell, "hh_unset", ())  # round 8: `unset X` hides computed variables
+        return {k: v for k, v in sp.items() if k not in gone}
 
     def all_vars(self) -> dict:
         """name -> (flags, value or None, is_array) for every shell variable."""
@@ -640,6 +641,12 @@ class Command_declare(Base):
             fl = set(attrs.get(k, ())) | set(res.get(k, ("",))[0])
             if k in self.exported:
                 fl.add("x")
+            if v.startswith("A"):  # round 8: indexed array (hh_shell encoding)
+                items = v[3:].split("") if len(v) > 3 else []
+                fl.add("a")
+                res[k] = ("".join(c for c in ATTR_ORDER if c in fl),
+                          "(" + " ".join(f"[{i}]={_dq(x)}" for i, x in enumerate(items)) + ")", True)
+                continue
             res[k] = ("".join(c for c in ATTR_ORDER if c in fl), v, False)
         for k, fl in attrs.items():
             if k not in self.environ and k not in res and self.valid_name(k):

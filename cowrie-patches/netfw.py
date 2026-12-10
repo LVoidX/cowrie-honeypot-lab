@@ -19,7 +19,7 @@ from cowrie.shell.command import HoneyPotCommand
 
 commands = {}
 
-SSH_VERSION = "OpenSSH_9.2p1 Debian-2+deb12u2, OpenSSL 3.0.11 19 Sep 2023"
+SSH_VERSION = "OpenSSH_9.2p1 Debian-2+deb12u10, OpenSSL 3.0.20 7 Apr 2026"  # = dpkg openssh-client / libssl3
 SYN_TIMEOUT = 131  # Linux default: tcp_syn_retries=6 -> ~127-131 s
 
 
@@ -87,12 +87,19 @@ class Command_ping(HoneyPotCommand):
         self.sent = 0
         self.t0 = time.time()
         self.timer = None
+        self.rtt = (0.02, 0.06)
+        self.rtts: list = []
         local = _local_ip(self.host)
         if local:
             self.ip, self.local = local, True
             self._begin()
             return
         self.local = False
+        gw = (getattr(self.protocol, "kippoIP", None) or "10.0.3.15").rsplit(".", 1)[0] + ".1"
+        if self.host == gw:  # the VCN's virtual router answers ICMP from its own subnet (round 8)
+            self.ip, self.local, self.rtt = gw, True, (0.2, 0.5)
+            self._begin()
+            return
         try:
             ipaddress.ip_address(self.host)
             self.ip = self.host
@@ -140,10 +147,13 @@ class Command_ping(HoneyPotCommand):
         if self.count and self.sent >= self.count:
             return self._finish()
         self.sent += 1
+        if self.local:
+            ms = random.uniform(*self.rtt)
+            self.rtts.append(ms)
         if self.local and not self.quiet:
-            ms = random.uniform(0.02, 0.06)
             name = "localhost" if self.ip == "127.0.0.1" else self.host
-            self.write(f"64 bytes from {name} ({self.ip}): icmp_seq={self.sent} ttl=64 time={ms:.3f} ms\n")
+            src = self.ip if name == self.ip else f"{name} ({self.ip})"
+            self.write(f"64 bytes from {src}: icmp_seq={self.sent} ttl=64 time={ms:.3f} ms\n")
         if self.count and self.sent >= self.count:
             # last probe sent: a lost reply is waited for (-W, default 10 s); a local one comes back at once
             wait = 0.0 if self.local else self.linger
@@ -163,8 +173,10 @@ class Command_ping(HoneyPotCommand):
         self.write(f"\n--- {self.host} ping statistics ---\n")
         self.write(f"{self.sent} packets transmitted, {got} received, {loss}% packet loss, time {ms}ms\n")
         if self.local and got:
-            a = [random.uniform(0.02, 0.06) for _ in range(3)]
-            self.write(f"rtt min/avg/max/mdev = {min(a):.3f}/{sum(a) / 3:.3f}/{max(a):.3f}/{random.uniform(0.003, 0.012):.3f} ms\n")
+            a = self.rtts or [random.uniform(*self.rtt)]
+            avg = sum(a) / len(a)
+            mdev = (sum((x - avg) ** 2 for x in a) / len(a)) ** 0.5
+            self.write(f"rtt min/avg/max/mdev = {min(a):.3f}/{avg:.3f}/{max(a):.3f}/{mdev:.3f} ms\n")
         self.exit(0 if self.local else 1)
 
     def handle_CTRL_C(self) -> None:

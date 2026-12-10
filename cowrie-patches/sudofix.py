@@ -754,6 +754,16 @@ def _sudo_wrap(cmdclass: Any, user: dict[str, Any], env: dict[str, str], cwd: st
                 except ImportError:
                     pass
 
+        def exit(self, *a: Any, **k: Any) -> Any:
+            cb = type(self).__dict__.get("_hh_close")
+            if cb is not None:
+                type(self)._hh_close = None
+                try:
+                    cb()
+                except Exception:
+                    pass
+            return super().exit(*a, **k)
+
     _AsTarget.__name__ = getattr(cmdclass, "__name__", "Command")
     return _AsTarget
 
@@ -790,7 +800,41 @@ class Command_sudo(HoneyPotCommand):
             self.protocol.password_input = False
         except Exception:
             pass
+        if getattr(self, "_hh_open", None):
+            ruser = self._hh_open
+            self._hh_open = None
+            self._journal([(time.time(), f"pam_unix(sudo:session): session closed for user {ruser}", 6)])
         super().exit(code)
+
+    # ------------------------------------------------------------ journal (round 8): what Debian's sudo logs
+    def _journal(self, rows) -> None:
+        """rows = [(t, msg, prio)] -> the visitor's journal (sysextra ledger, survives reconnects)."""
+        try:
+            from cowrie.commands import sysextra as _sx
+            unit = f"session-{_sx.session_number(self.protocol)}.scope"
+            _sx.journal_add(self.protocol, [(t, "sudo", int(self.pid), m, unit, p) for t, m, p in rows])
+        except Exception:
+            pass
+
+    def _jtty(self) -> str:
+        return "pts/0" if self._has_tty() else "unknown"
+
+    def _jcmd(self) -> str:
+        if self.login or self.shell:
+            sh = self.target.get("shell") or "/bin/bash"
+            return sh + (" -c " + " ".join(self.cmd) if self.cmd else "")
+        if self.validate:
+            return "validate"
+        if self.listing:
+            return "list"
+        return " ".join([self.resolved or (self.cmd[0] if self.cmd else "")] + list(self.cmd[1:]))
+
+    def _jhead(self) -> str:
+        me = self.user["username"]
+        return f"{me:>8} : "
+
+    def _jtail(self) -> str:
+        return f"TTY={self._jtty()} ; PWD={self.cwd} ; USER={self.target['username']} ; COMMAND={self._jcmd()}"
 
     # ------------------------------------------------------------ state shared per session
     def _stamps(self) -> dict[str, float]:
@@ -991,11 +1035,35 @@ class Command_sudo(HoneyPotCommand):
             self._tty(self._prompt_text())
         self.protocol.password_input = True
         self.awaiting = True
+        # sudoers passwd_timeout (default 5 min): tgetpass gives up, sudo reports it and stops asking
+        try:
+            self._hh_pwt = self.callLater(self.PASSWD_TIMEOUT, self._pw_timeout)
+        except Exception:
+            pass
+
+    PASSWD_TIMEOUT = 300
+
+    def _pw_timeout(self) -> None:
+        if not self.awaiting or self.exited:
+            return
+        self.awaiting = False
+        self.protocol.password_input = False
+        self._tty("\n")
+        self._err("timed out reading password")
+        if self.tries:
+            self._journal([(time.time(), self._jhead() + f"{self.tries} incorrect password attempt"
+                            f"{'s' if self.tries != 1 else ''} ; " + self._jtail(), 1)])
+            self._fail(f"{self.tries} incorrect password attempt{'s' if self.tries != 1 else ''}")
+        else:
+            self._fail("a password is required")
 
     def lineReceived(self, line: str) -> None:
         if not self.awaiting:
             return
         self.awaiting = False
+        t_ = getattr(self, "_hh_pwt", None)
+        if t_ is not None and t_.active():
+            t_.cancel()
         self.protocol.password_input = False
         self._tty("\n")
         self._check(line.rstrip("\r\n"))
@@ -1032,6 +1100,8 @@ class Command_sudo(HoneyPotCommand):
     def _no_password(self) -> None:
         self._err("no password was provided")
         if self.tries:
+            self._journal([(time.time(), self._jhead() + f"{self.tries} incorrect password attempt"
+                            f"{'s' if self.tries != 1 else ''} ; " + self._jtail(), 1)])
             self._fail(f"{self.tries} incorrect password attempt{'s' if self.tries != 1 else ''}")
         else:
             self._fail("a password is required")
@@ -1067,6 +1137,9 @@ class Command_sudo(HoneyPotCommand):
             self._authorized_action()
             return
         self.tries += 1
+        me = self.user["username"]
+        self._journal([(time.time(), f"pam_unix(sudo:auth): authentication failure; logname={me} uid={self.user['uid']} "
+                                     f"euid=0 tty=/dev/{self._jtty()} ruser={me} rhost=  user={me}", 5)])
         lo, hi = self.WRONG_PASSWORD_DELAY
         delay = random.uniform(lo, hi) if hi > 0 else 0
         self.protocol.password_input = True  # keep echo off while we "wait"
@@ -1075,6 +1148,7 @@ class Command_sudo(HoneyPotCommand):
             if self.exited:
                 return
             if self.tries >= self.MAX_TRIES:
+                self._journal([(time.time(), self._jhead() + f"{self.tries} incorrect password attempts ; " + self._jtail(), 1)])
                 self._fail(f"{self.tries} incorrect password attempts")
                 return
             if self.stdin_pw and not self._has_tty():
@@ -1172,6 +1246,16 @@ class Command_sudo(HoneyPotCommand):
         return env
 
     def _run(self) -> None:
+        now = time.time()
+        rows = []
+        if self.tries:
+            rows.append((now, self._jhead() + f"{self.tries} incorrect password attempt{'s' if self.tries != 1 else ''} ; "
+                         + self._jtail(), 1))
+        rows.append((now + 0.001, self._jhead() + self._jtail(), 5))
+        rows.append((now + 0.003, f"pam_unix(sudo:session): session opened for user {self.target['username']}"
+                                  f"(uid={self.target['uid']}) by {self.user['username']}(uid={self.user['uid']})", 6))
+        self._journal(rows)
+        self._hh_open = self.target["username"]
         t = dict(self.target)
         if self.run_gid is not None:
             t["gid"] = self.run_gid
@@ -1212,6 +1296,11 @@ class Command_sudo(HoneyPotCommand):
             self.pp.argv0 = argv[0]
             if self.stdin_pw and self.pw_lines:
                 self.pp.input_data = "\n".join(self.pw_lines).encode() + b"\n"
+        ruser, self._hh_open = self._hh_open, None
+        if ruser:  # "session closed" when the command itself ends (sudo exec()s it)
+            t_open = time.time()
+            wrapped._hh_close = lambda: self._journal([(max(time.time(), t_open + 0.006),
+                                                        f"pam_unix(sudo:session): session closed for user {ruser}", 6)])
         self.exec_command(self.pp, wrapped, *argv[1:])
 
 

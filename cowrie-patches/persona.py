@@ -123,10 +123,14 @@ mkdir("/srv/backup/borg/.ssh", uid=1001, gid=1001, mode=0o700, t=T_USERS)
 CLIENTS = [("sql01", "10.40.7.11", 824), ("www01", "10.40.7.12", 331), ("nas01", "10.40.7.14", 759),
            ("smtp01", "10.40.7.15", 298)]  # ~2200 segments x ~500MB = the 1.1T df shows
 B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+import base64 as _b64m, hashlib as _hlm
+def ed_pub(seed):
+    """A well-formed ssh-ed25519 public key (base64 blob): string "ssh-ed25519" + 32 key bytes. The same seeds give
+    sysextra's journal fingerprints (Accepted publickey ... SHA256:...), so ssh-keygen -lf agrees with the journal."""
+    return _b64m.b64encode(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + _hlm.sha256(seed.encode()).digest()).decode()
 ak = []
 for host, ip, _ in CLIENTS:
-    r = rnd("key" + host)
-    key = "AAAAC3NzaC1lZDI1NTE5AAAAI" + "".join(r.choice(B64) for _ in range(43))
+    key = ed_pub("borg-client-key:" + host)
     ak.append(f'command="borg serve --restrict-to-path /srv/backup/borg/repos/{host} --append-only",restrict ssh-ed25519 {key} root@{host}\n')
 put("/srv/backup/borg/.ssh/authorized_keys", "".join(ak), uid=1001, gid=1001, mode=0o600, t=T_USERS + 1800)
 mkdir("/srv/backup/borg/repos", uid=1001, gid=1001, mode=0o750, t=T_USERS + 1700)
@@ -142,23 +146,9 @@ for host, ip, segs in CLIENTS:
     put(f"{base}/README", "This is a Borg Backup repository.\nSee https://borgbackup.readthedocs.io/\n",
         uid=1001, gid=1001, mode=0o600, t=T_USERS + 2000)
     put(f"{base}/config", f"[repository]\nversion = 1\nsegments_per_dir = 1000\nmax_segment_size = 524288000\n"
-        f"append_only = 1\nstorage_quota = 0\nadditional_free_space = 0\nid = {rid}\nkey = hqlhbGdvcml0aG2mc2hhMjU2pGRhdGHaAZ4{keylines}\n\n",
+        f"append_only = 0\nstorage_quota = 0\nadditional_free_space = 0\nid = {rid}\nkey = hqlhbGdvcml0aG2mc2hhMjU2pGRhdGHaAZ4{keylines}\n\n",
         uid=1001, gid=1001, mode=0o600, t=T_USERS + 2000)
-    seg, i = 0, 0
-    first_t = T_USERS + 2 * 86400
-    for dirno in range(segs // 1000 + 1):
-        dd = mkdir(f"{base}/data/{dirno}", uid=1001, gid=1001, mode=0o700, t=run_t)
-        for _ in range(min(1000, segs - dirno * 1000)):
-            seg += r.randint(1, 3)
-            i += 1
-            # segments fill up over the months; the newest one was written last night
-            st = first_t + (run_t - first_t) * i // segs - r.randint(0, 3600)
-            dd[A_CONTENTS].append([str(seg), T_FILE, 1001, 1001, r.randint(490_000_000, 524_288_000),
-                                   stat.S_IFREG | 0o600, min(st, run_t), None, None, None])
-    for f, size in ((f"hints.{seg}", r.randint(900, 1600)), (f"index.{seg}", r.randint(40_000_000, 90_000_000)),
-                    (f"integrity.{seg}", 190), ("nonce", 16)):
-        d = node(base)
-        d[A_CONTENTS].append([f, T_FILE, 1001, 1001, size, stat.S_IFREG | 0o600, run_t, None, None, None])
+    # data/<n>/<segment>, index.N, hints.N, integrity.N, nonce: dynamic (procdyn <- sysextra.Repos)
 
 # scripts, cron, systemd units
 put("/usr/local/sbin/borg-check-all", """#!/bin/bash
@@ -179,7 +169,8 @@ echo "$(date -Is) offsite-sync start"
 echo "$(date -Is) offsite-sync done"
 """, mode=0o750, t=T_BORG + 1500)
 put("/etc/cron.d/offsite-sync", "# m h dom mon dow user command\n15 3 * * * root /usr/local/sbin/offsite-sync >> /var/log/borg/offsite.log 2>&1\n", t=T_BORG + 1600)
-put("/etc/cron.d/borg-compact", "# the clients prune (append-only); free the space on sundays\n30 6 * * 0 borg for r in /srv/backup/borg/repos/*/; do borg compact \"$r\"; done >> /var/log/borg/compact.log 2>&1\n", t=T_BORG + 1700)
+put("/etc/cron.d/borg-compact", "# the clients prune (their ssh key is --append-only); the space is freed here on sundays\n"
+    "30 6 * * 0 root for r in /srv/backup/borg/repos/*/; do echo \"== $(date -Is) compacting $r\"; sudo -u borg borg compact --info \"$r\"; done >> /var/log/borg/compact.log 2>&1\n", t=T_BORG + 1700)
 put("/etc/systemd/system/borg-check.service", """[Unit]
 Description=Verify borg repositories
 After=srv-backup.mount
@@ -219,29 +210,9 @@ link("/usr/local/bin/aws_completer", f"/usr/local/aws-cli/v2/current/bin/aws_com
 
 # logs
 mkdir("/var/log/borg", gid=4, mode=0o750, t=last_night)
-start_day = max(DAY(T_BORG) + 1, NOW // 86400 - 45)
-off, chk, cmp_ = [], [], []
-for day in range(start_day, NOW // 86400):
-    t0 = day * 86400 + 3 * 3600 + 15 * 60 + 1
-    r = rnd(f"off{day}")
-    dur = r.randint(180, 1500)
-    off.append(f"{time.strftime('%Y-%m-%dT%H:%M:%S+00:00', time.gmtime(t0))} offsite-sync start\n")
-    if r.random() < 0.03:
-        off.append("upload failed: ../sql01/data/0/" + str(r.randint(300, 400)) + " to s3://hbx-backup-offsite/bkp-node-04/sql01/data/0/ Could not connect to the endpoint URL: \"https://hbx-backup-offsite.s3.eu-west-1.amazonaws.com/\"\n")
-    off.append(f"{time.strftime('%Y-%m-%dT%H:%M:%S+00:00', time.gmtime(t0 + dur))} offsite-sync done\n")
-    if time.gmtime(day * 86400).tm_wday == 6:  # sunday
-        t1 = day * 86400 + 5 * 3600 + r.randint(0, 900)
-        for host, _, _ in CLIENTS:
-            chk.append(f"== {time.strftime('%Y-%m-%dT%H:%M:%S+00:00', time.gmtime(t1))} checking /srv/backup/borg/repos/{host}/\n"
-                       "Starting repository check\nfinished segment check at segment " + str(r.randint(300, 900)) +
-                       "\nStarting repository index check\nIndex object count match.\nFinished full repository check, no problems found.\n")
-            t1 += r.randint(300, 1400)
-        t2 = day * 86400 + 6 * 3600 + 30 * 60
-        for host, _, _ in CLIENTS:
-            cmp_.append(f"compaction freed about {r.randint(200, 9000) / 100:.2f} GB repository space.\n")
-put("/var/log/borg/offsite.log", "".join(off), gid=4, mode=0o640, t=last_night + 3 * 3600 + 15 * 60 + 900)
-put("/var/log/borg/check.log", "".join(chk), gid=4, mode=0o640, t=last_night)
-put("/var/log/borg/compact.log", "".join(cmp_), gid=4, mode=0o640, t=last_night)
+# offsite/check/compact.log: content, size and mtime are dynamic (procdyn <- sysextra.borg_log)
+for _f in ("offsite.log", "check.log", "compact.log"):
+    put(f"/var/log/borg/{_f}", "", gid=4, mode=0o640, t=last_night)
 mkdir(f"/var/log/journal/{MACHINE_ID}", gid=999, mode=0o2755, t=BOOT + 4)
 d = node(f"/var/log/journal/{MACHINE_ID}")
 d[A_CTIME] = BOOT + 4
@@ -273,65 +244,228 @@ for host, ip, _ in CLIENTS:
     r = rnd("kh" + host)
     salt = "".join(r.choice(B64) for _ in range(27)) + "="
     hsh = "".join(r.choice(B64) for _ in range(27)) + "="
-    kh += f"|1|{salt}|{hsh} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{''.join(r.choice(B64) for _ in range(43))}\n"
+    kh += f"|1|{salt}|{hsh} ssh-ed25519 {ed_pub('host-key:' + host)}\n"
 put("/root/.ssh/known_hosts", kh, mode=0o644, t=T_BORG + 2200)
 mkdir("/home/mark/.ssh", uid=1000, gid=1000, mode=0o700, t=ADMIN + 300)
-r = rnd("philkey")
-put("/home/mark/.ssh/authorized_keys", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "".join(r.choice(B64) for _ in range(43)) + " mark@ws-mja\n",
+put("/home/mark/.ssh/authorized_keys", "ssh-ed25519 " + ed_pub("mark@ws-mja") + " mark@ws-mja\n",
     uid=1000, gid=1000, mode=0o600, t=ADMIN + 300)
 put("/home/mark/.lesshst", ".less-history-file:\n.search\n\"borg\n\"segment\n", uid=1000, gid=1000, mode=0o600, t=NOW - 6 * 86400)
 
 # apt / dpkg history
-hist = [f"""
-Start-Date: {time.strftime('%Y-%m-%d  %H:%M:%S', time.gmtime(T_BORG))}
-Commandline: apt install borgbackup sudo tmux htop lsof rsync
-Requested-By: mark (1000)
-Install: borgbackup:amd64 (1.2.4-1), python3-msgpack:amd64 (1.0.3-2+b1, automatic), libxxhash0:amd64 (0.8.1-1, automatic), sudo:amd64 (1.9.13p3-1+deb12u1), tmux:amd64 (3.3a-3), htop:amd64 (3.2.2-2), lsof:amd64 (4.95.0-1), rsync:amd64 (3.2.7-1)
-End-Date: {time.strftime('%Y-%m-%d  %H:%M:%S', time.gmtime(T_BORG + 19))}
-"""]
-up_pkgs = ["libc6:amd64", "libc-bin:amd64", "openssh-client:amd64", "openssh-server:amd64", "openssh-sftp-server:amd64",
-           "libssl3:amd64", "openssl:amd64", "tzdata:all", "libsystemd0:amd64", "systemd:amd64", "libudev1:amd64",
-           "curl:amd64", "libcurl4:amd64", "sudo:amd64", "rsync:amd64", "libexpat1:amd64", "python3.11:amd64",
-           "libpython3.11-stdlib:amd64", "libgnutls30:amd64", "libxml2:amd64", "less:amd64", "vim-tiny:amd64"]
-# real version chains (audit 12-10: random "7.8-4+deb12u5 -> 3.5-4+deb12u7" versions were impossible): every
-# upgrade of a package goes ...+deb12u(N-1) -> +deb12uN, ending at the version dpkg -l shows today.
+# package groups that Debian always ships together (audit a1/F10: libc6 and libc-bin must stay in sync, so must
+# libssl3 and openssl). Every group member steps ...deb12u(N-1) -> deb12uN in the same run.
+UP_GROUPS = [["libc6:amd64", "libc-bin:amd64"], ["openssh-client:amd64", "openssh-server:amd64", "openssh-sftp-server:amd64"],
+             ["libssl3:amd64", "openssl:amd64"], ["tzdata:all"], ["libsystemd0:amd64", "systemd:amd64", "libudev1:amd64", "udev:amd64",
+                                                "systemd-timesyncd:amd64", "libpam-systemd:amd64"],
+             ["curl:amd64", "libcurl4:amd64"], ["sudo:amd64"], ["rsync:amd64"], ["libexpat1:amd64"],
+             ["python3.11:amd64", "python3.11-minimal:amd64", "libpython3.11-stdlib:amd64", "libpython3.11-minimal:amd64"],
+             ["libgnutls30:amd64"], ["libxml2:amd64"], ["less:amd64"], ["vim:amd64", "vim-tiny:amd64", "vim-common:all", "vim-runtime:all"]]
 def _ver(pkg):
     m = re.search(r"^Version: (\S+)", stanzas.get(pkg.split(":")[0], ""), re.M)
     return m.group(1) if m else None
 _chain = {}
-for p in up_pkgs:
-    v = _ver(p)
-    m = re.match(r"(.*\+deb12u)(\d+)$", v or "")
-    if m and int(m.group(2)) >= 2:
-        _chain[p] = [m.group(1), int(m.group(2))]
+for _g in UP_GROUPS:
+    for p in _g:
+        v = _ver(p)
+        m = re.match(r"(.*[+~]deb12u)(\d+)$", v or "")
+        if m and int(m.group(2)) >= 2:
+            _chain[p] = [m.group(1), int(m.group(2))]
+_groups = [[p for p in g if p in _chain] for g in UP_GROUPS]
+_groups = [g for g in _groups if g]
+
+
+def uu_run(day):
+    """(start, end) of the unattended-upgrade run on `day` = sysextra's apt-daily-upgrade.timer/.service journal
+    (06:00 + RandomizedDelaySec=1h, run 23 s x 0.6-1.5)."""
+    import random as _r
+    t = day * 86400 + 6 * 3600
+    f = t + _r.Random(f"{HOST}:apt-daily-upgrade.timer:{t}").uniform(0, 3600)
+    f += _r.Random(f"{HOST}:apt-daily-upgrade.timer:ms:{t}").uniform(0.001, 0.09)
+    run = 23 * _r.Random(f"{HOST}:run:apt-daily-upgrade.service:{int(f)}").uniform(0.6, 1.5)
+    return f, f + run
+
+
 _events = []
 day = DAY(T_BORG) + 9
 while day < NOW // 86400 - 2:
     r = rnd(f"apt{day}")
-    _events.append((day, r, sorted(r.sample(sorted(_chain), min(len(_chain), r.randint(1, 3))))))
+    _events.append((day, r, r.sample(range(len(_groups)), min(len(_groups), r.randint(1, 3)))))
     day += r.randint(6, 16)
-# walk backwards from today so the newest upgrade of each package lands on its installed version
+# walk backwards from today so the newest upgrade of each package lands on its installed version (max 4 steps:
+# the 12.10 image already had recent point releases)
 _steps = {p: c[1] for p, c in _chain.items()}
-_rows = []
+_floor = {p: max(1, c[1] - 4) for p, c in _chain.items()}
+_runs = []  # (start, end, [(pkg, old, new)])
 for day, r, chosen in reversed(_events):
     ups = []
-    for p in chosen:
-        n = _steps[p]
-        if n < 2:
-            continue
-        pre = _chain[p][0]
-        ups.append(f"{p} ({pre}{n - 1}, {pre}{n})")
-        _steps[p] = n - 1
+    for gi in chosen:
+        for p in _groups[gi]:
+            n = _steps[p]
+            if n - 1 < _floor[p]:
+                continue
+            pre = _chain[p][0]
+            ups.append((p, f"{pre}{n - 1}", f"{pre}{n}"))
+            _steps[p] = n - 1
     if ups:
-        t = day * 86400 + 6 * 3600 + r.randint(0, 3000)
-        _rows.append(f"""
-Start-Date: {time.strftime('%Y-%m-%d  %H:%M:%S', time.gmtime(t))}
-Commandline: /usr/bin/unattended-upgrade
-Upgrade: {', '.join(sorted(ups))}
-End-Date: {time.strftime('%Y-%m-%d  %H:%M:%S', time.gmtime(t + r.randint(8, 60)))}
-""")
-hist += list(reversed(_rows))
-put("/var/log/apt/history.log", "".join(hist), mode=0o644, t=ts("2026-10-20 06:25:41"))
+        a, b = uu_run(day)
+        _runs.append((a + 2.4, b - 1.1, sorted(ups)))
+_runs.reverse()
+_inst_v = {p: f"{_chain[p][0]}{_steps[p]}" for p in _chain}
+_borg_pk = [("borgbackup:amd64", "1.2.4-1", False), ("python3-msgpack:amd64", "1.0.3-2+b1", True),
+            ("libxxhash0:amd64", "0.8.1-1", True), ("tmux:amd64", "3.3a-3", False), ("htop:amd64", "3.2.2-2", False),
+            ("lsof:amd64", "4.95.0-1", False), ("rsync:amd64", _inst_v.get("rsync:amd64", "3.2.7-1"), False)]
+_apt_ev = [(T_BORG, T_BORG + 19, "apt install borgbackup tmux htop lsof rsync", "mark (1000)",
+            [(p, None, v) for p, v, _a in _borg_pk], {p for p, _v, a in _borg_pk if a})]
+_apt_ev += [(a, b, "/usr/bin/unattended-upgrade", None, ups, set()) for a, b, ups in _runs]
+
+
+def _gm(t, f="%Y-%m-%d %H:%M:%S"):
+    return time.strftime(f, time.gmtime(t))
+
+
+def _hist_entry(a, b, cmd, by, pk, auto):
+    ins = [f"{p} ({v}{', automatic' if p in auto else ''})" for p, o, v in pk if o is None]
+    up = [f"{p} ({o}, {v})" for p, o, v in pk if o is not None]
+    s = f"\nStart-Date: {_gm(a, '%Y-%m-%d  %H:%M:%S')}\nCommandline: {cmd}\n"
+    if by:
+        s += f"Requested-By: {by}\n"
+    if ins:
+        s += "Install: " + ", ".join(ins) + "\n"
+    if up:
+        s += "Upgrade: " + ", ".join(up) + "\n"
+    return s + f"End-Date: {_gm(b, '%Y-%m-%d  %H:%M:%S')}\n"
+
+
+def _dpkg_entry(a, b, pk):
+    out = []
+    n = len(pk)
+    span = max(2.0, b - a - 1)
+    t = a + 0.6
+    out.append((t, "startup archives unpack"))
+    for i, (p, o, v) in enumerate(pk):
+        t = a + 0.6 + span * 0.55 * (i + 1) / n
+        if o is None:
+            out += [(t, f"install {p} <none> {v}"), (t, f"status half-installed {p} {v}"), (t, f"status unpacked {p} {v}")]
+        else:
+            out += [(t, f"upgrade {p} {o} {v}"), (t, f"status half-configured {p} {o}"), (t, f"status unpacked {p} {o}"),
+                    (t, f"status half-installed {p} {o}"), (t, f"status unpacked {p} {v}")]
+    t = a + 0.6 + span * 0.6
+    out.append((t, "startup packages configure"))
+    for i, (p, o, v) in enumerate(pk):
+        t = a + 0.6 + span * (0.6 + 0.38 * (i + 1) / n)
+        out += [(t, f"configure {p} {v} <none>"), (t, f"status unpacked {p} {v}"),
+                (t, f"status half-configured {p} {v}"), (t, f"status installed {p} {v}")]
+    if any(p.startswith(("libc", "libssl", "libsystemd", "libcurl", "libexpat", "libxml", "libgnutls", "libpython",
+                         "libxxhash", "libudev")) for p, _o, _v in pk):
+        out += [(t + 0.3, "trigproc libc-bin:amd64 " + _inst_ver_at("libc-bin:amd64", a) + " <none>"),
+                (t + 0.3, "status half-configured libc-bin:amd64 " + _inst_ver_at("libc-bin:amd64", a)),
+                (t + 0.4, "status installed libc-bin:amd64 " + _inst_ver_at("libc-bin:amd64", a))]
+    if any(p.startswith(("systemd", "openssh-server", "udev")) or _o is None for p, _o, _v in pk):
+        out += [(t + 0.5, "trigproc man-db:amd64 2.11.2-2 <none>"), (t + 0.5, "status half-configured man-db:amd64 2.11.2-2"),
+                (t + 1.2, "status installed man-db:amd64 2.11.2-2")]
+    return [f"{_gm(x)} {line}" for x, line in out]
+
+
+def _inst_ver_at(pkg, t):
+    v = _inst_v.get(pkg) or _ver(pkg) or "?"
+    for a, b, _c, _by, pk, _au in _apt_ev:
+        if a > t:
+            break
+        for p, o, nv in pk:
+            if p == pkg:
+                v = nv
+    return v
+
+
+# logrotate: apt/history.log + term.log monthly, rotate 12, compress, notifempty; dpkg.log monthly, rotate 12,
+# compress + delaycompress -> each file holds only entries since its last rotation (1st of a month, 00:00 + jitter)
+import gzip as _gz
+def _logrotate_t(day):
+    import random as _r
+    t = day * 86400
+    return t + _r.Random(f"{HOST}:logrotate.timer:{t}").uniform(0, 3600) + 1.2
+
+
+def _month_starts(t0, t1):
+    out = []
+    y, mo = time.gmtime(t0)[:2]
+    while True:
+        mo += 1
+        if mo > 12:
+            y, mo = y + 1, 1
+        d = calendar.timegm((y, mo, 1, 0, 0, 0)) // 86400
+        if d * 86400 > t1:
+            return out
+        out.append(d)
+
+
+def rotated_log(path, entries, mode=0o644, gid=0, delay=False, keep=12, empty_t=None):
+    """entries = [(t, text)] sorted; write path, path.1(.gz) ... like logrotate monthly with notifempty."""
+    chunks, cur, rot_t = [], [], []
+    rots = [_logrotate_t(d) for d in _month_starts(entries[0][0] if entries else NOW, NOW)]
+    i = 0
+    for rt in rots:
+        while i < len(entries) and entries[i][0] < rt:
+            cur.append(entries[i]); i += 1
+        if cur:  # notifempty: an empty log is not rotated
+            chunks.append(cur); rot_t.append(rt); cur = []
+    cur += entries[i:]
+    d = mkdir(os.path.dirname(path))
+    base = os.path.basename(path)
+    d[A_CONTENTS][:] = [c for c in d[A_CONTENTS] if not re.fullmatch(re.escape(base) + r"(\.\d+(\.gz)?)?", c[A_NAME])]
+    put(path, "".join(x[1] for x in cur), mode=mode, gid=gid, t=int(cur[-1][0]) if cur else int(rot_t[-1] if rot_t else (empty_t or NOW)))
+    for k, ch in enumerate(reversed(chunks[-keep:]), 1):
+        body = "".join(x[1] for x in ch).encode()
+        last = int(ch[-1][0])
+        if delay and k == 1:
+            put(f"{path}.1", body, mode=mode, gid=gid, t=last)
+        else:
+            put(f"{path}.{k}.gz", _gz.compress(body, mtime=last), mode=mode, gid=gid, t=int(rot_t[-k] if k <= len(rot_t) else last) + 1)
+
+
+_hist, _term, _dpkg = [], [], []
+for a, b, cmd, by, pk, auto in _apt_ev:
+    _hist.append((b, _hist_entry(a, b, cmd, by, pk, auto)))
+    _dpkg += [(a + 0.6, l + "\n") for l in _dpkg_entry(a, b, pk)]
+    _term.append((b, f"\nLog started: {_gm(a, '%Y-%m-%d  %H:%M:%S')}\n"
+                     + "".join(f"Preparing to unpack .../{p.split(':')[0]}_{v.replace(':', '%3a')}_{p.split(':')[1] if p.split(':')[1] != 'all' else 'all'}.deb ...\n"
+                               f"Unpacking {p} ({v}){' over (' + o + ')' if o else ''} ...\n" for p, o, v in pk)
+                     + "".join(f"Setting up {p} ({v}) ...\n" for p, o, v in pk)
+                     + f"Log ended: {_gm(b, '%Y-%m-%d  %H:%M:%S')}\n"))
+_dpkg.sort(key=lambda x: x[0])
+rotated_log("/var/log/apt/history.log", _hist)
+rotated_log("/var/log/apt/term.log", _term, mode=0o640, gid=4)
+rotated_log("/var/log/dpkg.log", _dpkg, delay=True)
+# apt's own dir: changed when logrotate last created a file in it
+node("/var/log/apt")[A_CTIME] = max(c[A_CTIME] for c in node("/var/log/apt")[A_CONTENTS])
+
+# unattended-upgrades: one short run every morning (= journal), the upgrade runs log the packages
+_uu, _uud = [], []
+for day in range(max(DAY(T_BORG) + 1, NOW // 86400 - 70), NOW // 86400 + 1):
+    a, b = uu_run(day)
+    if b > NOW - 60:
+        break
+    run = next((x for x in _runs if abs(x[0] - a - 2.4) < 1), None)
+    ms = lambda t: _gm(t) + "," + str(int((t % 1) * 1000)).zfill(3)
+    _uu.append((a, f"{ms(a + 1.9)} INFO Starting unattended upgrades script\n"
+                   f"{ms(a + 1.9)} INFO Allowed origins are: origin=Debian,codename=bookworm,label=Debian, "
+                   f"origin=Debian,codename=bookworm,label=Debian-Security, origin=Debian,codename=bookworm-security,label=Debian-Security\n"
+                   f"{ms(a + 1.9)} INFO Initial blacklist: linux-\n{ms(a + 1.9)} INFO Initial whitelist (not strict): \n"))
+    if run:
+        names = " ".join(p.split(":")[0] for p, _o, _v in run[2])
+        _uu.append((run[0], f"{ms(run[0] - 0.3)} INFO Packages that will be upgraded: {names}\n"
+                            f"{ms(run[0] - 0.2)} INFO Writing dpkg log to /var/log/unattended-upgrades/unattended-upgrades-dpkg.log\n"
+                            f"{ms(run[1] + 0.4)} INFO All upgrades installed\n"))
+        _uud.append((run[1], _term[[x[0] for x in _hist].index(run[1])][1]))
+    else:
+        _uu.append((a + 2.5, f"{ms(a + 2.6)} INFO No packages found that can be upgraded unattended and no pending auto-removals\n"))
+rotated_log("/var/log/unattended-upgrades/unattended-upgrades.log", _uu, keep=6)
+if _uud:
+    rotated_log("/var/log/unattended-upgrades/unattended-upgrades-dpkg.log", _uud, keep=6)
+put("/var/log/unattended-upgrades/unattended-upgrades-shutdown.log", "", t=int(BOOT - 545))
+_uud_dir = node("/var/log/unattended-upgrades")
+_uud_dir[A_CONTENTS][:] = [c for c in _uud_dir[A_CONTENTS] if c[A_NAME].startswith("unattended-upgrades")]
+_uud_dir[A_CTIME] = max(c[A_CTIME] for c in _uud_dir[A_CONTENTS])
 
 
 # ---------------------------------------------------------------- lived-in details (blind audit 12-10)
@@ -364,14 +498,14 @@ for d_ in (".ICE-unix", ".X11-unix", ".XIM-unix", ".font-unix"):
 
 # mark's own history (an admin who set this box up and checks on it now and then)
 put("/home/mark/.bash_history", """sudo apt update
-sudo apt install borgbackup
+sudo apt install borgbackup tmux htop lsof rsync
 lsblk
 sudo mkfs.ext4 -L backup /dev/sdb1
 sudo blkid /dev/sdb1
 sudo vi /etc/fstab
 sudo mount -a
 df -h
-sudo adduser --system --group --home /srv/backup/borg --shell /bin/sh borg
+sudo adduser --disabled-password --gecos "" --home /srv/backup/borg --shell /bin/sh borg
 sudo -u borg mkdir -p /srv/backup/borg/repos
 sudo vi /srv/backup/borg/.ssh/authorized_keys
 sudo chmod 600 /srv/backup/borg/.ssh/authorized_keys
@@ -710,3 +844,331 @@ print("symlink targets fixed:", _fixed)
 for _p in ("/sbin/ifconfig", "/usr/sbin/ifconfig", "/bin/ifconfig", "/usr/bin/ifconfig"):
     if node(_p) is not None:
         remove(_p)
+
+# ================================================================ round 8 (audits 5/a1/a2): one consistent machine
+# dpkg's status file was last written by the newest dpkg run
+node("/var/lib/dpkg/status")[A_CTIME] = int(_dpkg[-1][0]) if _dpkg else node("/var/lib/dpkg/status")[A_CTIME]
+# runit is not installed on Debian 12 cloud images
+if node("/var/log/runit") is not None:
+    remove("/var/log/runit")
+
+# /etc/nsswitch.conf as Debian 12 ships it (libnss-systemd adds "systemd")
+put("/etc/nsswitch.conf", """# /etc/nsswitch.conf
+#
+# Example configuration of GNU Name Service Switch functionality.
+# If you have the `glibc-doc-reference' and `info' packages installed, try:
+# `info libc "Name Service Switch"' for information about this file.
+
+passwd:         files systemd
+group:          files systemd
+shadow:         files systemd
+gshadow:        files systemd
+
+hosts:          files dns
+networks:       files
+
+protocols:      db files
+services:       db files
+ethers:         db files
+rpc:            db files
+
+netgroup:       nis
+""", t=IMAGE)
+
+# ---- /sys: block devices where lsblk says (virtio-scsi host2, HCTL 2:0:0:0 / 2:0:0:1), class links relative
+_SCSI = "/sys/devices/pci0000:00/0000:00:04.0/virtio2/host2"
+_sysb = node("/sys/block")
+for i, disk in enumerate(("sda", "sdb")):
+    n = next((c for c in _sysb[A_CONTENTS] if c[A_NAME] == disk), None)
+    if n is None or n[A_TYPE] != T_DIR:
+        continue
+    for c in n[A_CONTENTS]:  # per-disk and per-partition I/O counters (served live by procdyn)
+        if c[A_TYPE] == T_DIR and c[A_NAME].startswith(disk):
+            c[A_CONTENTS].append(["stat", T_FILE, 0, 0, 4096, stat.S_IFREG | 0o444, BOOT + 2, None, None, None])
+            c[A_CONTENTS].append(["inflight", T_FILE, 0, 0, 4096, stat.S_IFREG | 0o444, BOOT + 2, None, None, None])
+    n[A_CONTENTS].append(["stat", T_FILE, 0, 0, 4096, stat.S_IFREG | 0o444, BOOT + 2, None, None, None])
+    n[A_CONTENTS].append(["inflight", T_FILE, 0, 0, 4096, stat.S_IFREG | 0o444, BOOT + 2, None, None, None])
+    tgt = f"{_SCSI}/target2:0:0/2:0:0:{i}/block"
+    d = mkdir(tgt, t=BOOT + 2)
+    d[A_CONTENTS][:] = [c for c in d[A_CONTENTS] if c[A_NAME] != disk] + [n]
+    _sysb[A_CONTENTS].remove(n)
+    link(f"/sys/block/{disk}", f"../devices/pci0000:00/0000:00:04.0/virtio2/host2/target2:0:0/2:0:0:{i}/block/{disk}", t=BOOT + 2)
+for i in range(8):
+    if node(f"/sys/devices/virtual/block/loop{i}") is None:
+        mkdir(f"/sys/devices/virtual/block/loop{i}", t=BOOT + 2)
+_cb = mkdir("/sys/class/block", t=BOOT + 2)
+_cb[A_CONTENTS][:] = []
+for i, (disk, parts) in enumerate((("sda", ("sda1", "sda14", "sda15")), ("sdb", ("sdb1",)))):
+    rel = f"../../devices/pci0000:00/0000:00:04.0/virtio2/host2/target2:0:0/2:0:0:{i}/block/{disk}"
+    link(f"/sys/class/block/{disk}", rel, t=BOOT + 2)
+    for p_ in parts:
+        link(f"/sys/class/block/{p_}", f"{rel}/{p_}", t=BOOT + 2)
+for i in range(8):
+    link(f"/sys/class/block/loop{i}", f"../../devices/virtual/block/loop{i}", t=BOOT + 2)
+_sb = node("/sys/block")
+for c in list(_sb[A_CONTENTS]):
+    if c[A_TYPE] == T_DIR and c[A_NAME].startswith("loop"):
+        _sb[A_CONTENTS].remove(c)
+        link(f"/sys/block/{c[A_NAME]}", f"../devices/virtual/block/{c[A_NAME]}", t=BOOT + 2)
+for _vb in [c[A_NAME] for c in (node("/sys/devices/virtual/block") or [None] * 8)[A_CONTENTS]
+            if not re.fullmatch(r"loop[0-7]", c[A_NAME])] if node("/sys/devices/virtual/block") else []:
+    remove(f"/sys/devices/virtual/block/{_vb}")
+for _pp in ("/sys/devices/pci0000:00/0000:00:02.0/virtio1/block", "/sys/devices/pci0000:00/0000:00:03.0/virtio2/block"):
+    if node(_pp) is not None:
+        remove(_pp)
+# by-path: virtio-scsi channel:target:lun (sdb = LUN 1, like HCTL 2:0:0:1)
+_bp = node("/dev/disk/by-path")
+if _bp is not None:
+    _bp[A_CONTENTS][:] = []
+for i, dev in enumerate(("sda", "sdb")):
+    link(f"/dev/disk/by-path/pci-0000:00:04.0-scsi-0:0:0:{i}", f"../../{dev}", t=BOOT)
+    for p_ in {"sda": ("sda1", "sda14", "sda15"), "sdb": ("sdb1",)}[dev]:
+        link(f"/dev/disk/by-path/pci-0000:00:04.0-scsi-0:0:0:{i}-part{p_[3:]}", f"../../{p_}", t=BOOT)
+
+# ---- /sys/class/net: lo + eth0 only (no tunnel/bonding modules loaded); eth0 is the virtio NIC on the PCI bus
+_cn = node("/sys/class/net")
+_vn = node("/sys/devices/virtual/net")
+_eth = next((c for c in _vn[A_CONTENTS] if c[A_NAME] == "eth0"), None) if _vn else None
+if _vn is not None:
+    _vn[A_CONTENTS][:] = [c for c in _vn[A_CONTENTS] if c[A_NAME] == "lo"]
+_NIC = "/sys/devices/pci0000:00/0000:00:03.0/virtio1/net"
+if _eth is not None:
+    d = mkdir(_NIC, t=BOOT + 2)
+    d[A_CONTENTS][:] = [c for c in d[A_CONTENTS] if c[A_NAME] != "eth0"] + [_eth]
+_cn[A_CONTENTS][:] = []
+link("/sys/class/net/lo", "../../devices/virtual/net/lo", t=BOOT + 2)
+link("/sys/class/net/eth0", "../../devices/pci0000:00/0000:00:03.0/virtio1/net/eth0", t=BOOT + 2)
+_mac = hashlib.md5(("mac" + HOST).encode()).hexdigest()  # = sysextra Base.mac()
+_MAC = f"02:00:17:{_mac[0:2]}:{_mac[2:4]}:{_mac[4:6]}"
+for ifc, base, vals in (("eth0", f"{_NIC}/eth0", dict(address=_MAC, broadcast="ff:ff:ff:ff:ff:ff", mtu=1500, ifindex=2,
+                                                       iflink=2, type=1, addr_len=6, operstate="up", carrier=1,
+                                                       carrier_changes=2, carrier_up_count=1, carrier_down_count=1,
+                                                       speed=-1, duplex="unknown", tx_queue_len=1000, flags="0x1003",
+                                                       dormant=0, link_mode=0, addr_assign_type=0, dev_id="0x0",
+                                                       dev_port=0, name_assign_type=4, netdev_group=0, proto_down=0,
+                                                       testing=0, ifalias="", gro_flush_timeout=0,
+                                                       napi_defer_hard_irqs=0, threaded=0,
+                                                       uevent="INTERFACE=eth0\nIFINDEX=2")),
+                        ("lo", "/sys/devices/virtual/net/lo", dict(address="00:00:00:00:00:00", broadcast="00:00:00:00:00:00",
+                                                                   mtu=65536, ifindex=1, iflink=1, type=772, addr_len=6,
+                                                                   operstate="unknown", carrier=1, flags="0x9",
+                                                                   tx_queue_len=1000, uevent="INTERFACE=lo\nIFINDEX=1"))):
+    mkdir(base, t=BOOT + 2)
+    for k, v in vals.items():
+        put(f"{base}/{k}", f"{v}\n", mode=0o444 if k not in ("mtu", "flags", "tx_queue_len", "ifalias") else 0o644, t=BOOT + 2)
+    mkdir(f"{base}/statistics", t=BOOT + 2)
+    st_ = node(f"{base}/statistics")
+    st_[A_CONTENTS][:] = []
+    for k in ("collisions", "multicast", "rx_bytes", "rx_compressed", "rx_crc_errors", "rx_dropped", "rx_errors",
+              "rx_fifo_errors", "rx_frame_errors", "rx_length_errors", "rx_missed_errors", "rx_nohandler",
+              "rx_over_errors", "rx_packets", "tx_aborted_errors", "tx_bytes", "tx_carrier_errors", "tx_compressed",
+              "tx_dropped", "tx_errors", "tx_fifo_errors", "tx_heartbeat_errors", "tx_packets", "tx_window_errors"):
+        st_[A_CONTENTS].append([k, T_FILE, 0, 0, 4096, stat.S_IFREG | 0o444, BOOT + 2, None, None, None])
+
+# ---- CPUs: the VM has 2 vCPUs (= nproc, lscpu, /proc/cpuinfo)
+_cpu = node("/sys/devices/system/cpu")
+if _cpu is not None:
+    _cpu[A_CONTENTS][:] = [c for c in _cpu[A_CONTENTS] if not re.fullmatch(r"cpu([2-9]|\d\d+)", c[A_NAME])]
+    for f, v in (("online", "0-1"), ("possible", "0-1"), ("present", "0-1"), ("offline", ""), ("kernel_max", "8191"),
+                 ("isolated", ""), ("nohz_full", "  (null)")):
+        put(f"/sys/devices/system/cpu/{f}", v + "\n", mode=0o444, t=BOOT + 2)
+
+# ---- DMI = dmesg/hostnamectl (QEMU Q35, SeaBIOS 1.16.2)
+_DMI = {"bios_vendor": "SeaBIOS", "bios_version": "1.16.2-debian-1.16.2-1", "bios_date": "04/01/2014",
+        "bios_release": "0.0", "sys_vendor": "QEMU", "product_name": "Standard PC (Q35 + ICH9, 2009)",
+        "product_version": "pc-q35-7.2", "product_family": "", "product_sku": "", "chassis_vendor": "QEMU",
+        "chassis_type": "1", "chassis_version": "pc-q35-7.2", "chassis_asset_tag": "", "board_vendor": "",
+        "board_name": "", "board_version": "", "board_asset_tag": ""}
+_DMI["modalias"] = ("dmi:bvnSeaBIOS:bvr1.16.2-debian-1.16.2-1:bd04/01/2014:br0.0:svnQEMU:pnStandardPC(Q35+ICH9,2009):"
+                    "pvrpc-q35-7.2:cvnQEMU:ct1:cvrpc-q35-7.2:sku:")
+for k, v in _DMI.items():
+    put(f"/sys/devices/virtual/dmi/id/{k}", v + "\n", mode=0o444, t=BOOT + 2)
+for k in ("product_serial", "product_uuid", "chassis_serial", "board_serial"):
+    put(f"/sys/devices/virtual/dmi/id/{k}", "\n", mode=0o400, t=BOOT + 2)
+put("/sys/devices/virtual/dmi/id/uevent", "MODALIAS=" + _DMI["modalias"] + "\n", t=BOOT + 2)
+_cd = node("/sys/class/dmi")
+if _cd is not None:
+    _cd[A_CONTENTS][:] = [c for c in _cd[A_CONTENTS] if c[A_NAME] != "id"]
+link("/sys/class/dmi/id", "../../devices/virtual/dmi/id", t=BOOT + 2)
+
+# ---- /proc files served live by procdyn need a node (cmdline/stat/loadavg/swaps/diskstats exist already)
+for _pf in ("cmdline", "stat", "loadavg", "swaps", "diskstats", "uptime"):
+    if node(f"/proc/{_pf}") is None:
+        node("/proc")[A_CONTENTS].append([_pf, T_FILE, 0, 0, 0, stat.S_IFREG | 0o444, BOOT, None, None, None])
+
+# ---- www01's rsync tree (21.4 GB "total size" in rsyncd.log): /var/www/shared of a small web shop
+_rs = "/srv/backup/rsync/www01-static"
+_r = rnd("www01-static-tree")
+_tot = 0
+_first = calendar.timegm((2023, 2, 1, 0, 0, 0))
+_months = []
+_y, _m = 2023, 2
+while calendar.timegm((_y, _m, 1, 0, 0, 0)) < last_night:
+    _months.append((_y, _m))
+    _m += 1
+    if _m > 12:
+        _y, _m = _y + 1, 1
+_kinds = [("jpg", 180_000, 4_800_000), ("png", 40_000, 1_900_000), ("webp", 30_000, 600_000), ("pdf", 90_000, 14_000_000)]
+for _y, _m in _months:
+    d0 = calendar.timegm((_y, _m, 1, 0, 0, 0))
+    d1 = min(calendar.timegm((_y + (_m == 12), _m % 12 + 1, 1, 0, 0, 0)), last_night)
+    nfiles = _r.randint(55, 95)
+    up = f"{_rs}/uploads/{_y}/{_m:02d}"
+    mkdir(up, uid=1001, gid=1001, t=d0 + 3600)
+    d = node(up)
+    newest = d0 + 3600
+    for k in range(nfiles):
+        ext, lo, hi = _r.choice(_kinds)
+        sz = int(_r.triangular(lo, hi, lo * 3))
+        t = _r.uniform(d0, max(d0 + 60, d1 - 300))
+        t = int(t)
+        newest = max(newest, t)
+        name = f"{_r.choice(['product', 'banner', 'img', 'IMG', 'catalogus', 'factuur-voorbeeld', 'hero', 'thumb'])}-{_r.randint(1000, 99999)}"
+        if ext == "jpg" and _r.random() < 0.5:
+            for w in (150, 300, 768):
+                d[A_CONTENTS].append([f"{name}-{w}x{w * 2 // 3}.{ext}", T_FILE, 1001, 1001, sz // (12 if w < 300 else 5),
+                                      stat.S_IFREG | 0o644, t, None, None, None])
+                _tot += sz // (12 if w < 300 else 5)
+        d[A_CONTENTS].append([f"{name}.{ext}", T_FILE, 1001, 1001, sz, stat.S_IFREG | 0o644, t, None, None, None])
+        _tot += sz
+for sub, files in (("css", [("style.min.css", 184_220), ("vendor.min.css", 92_310), ("print.css", 4_118)]),
+                   ("js", [("app.min.js", 412_903), ("vendor.min.js", 1_203_771), ("checkout.min.js", 88_120)]),
+                   ("fonts", [("inter-var.woff2", 324_112), ("inter-var-italic.woff2", 348_890)]),
+                   ("downloads", [("algemene-voorwaarden.pdf", 211_034), ("retourformulier.pdf", 98_771),
+                                  ("prijslijst-2026.pdf", 1_402_337)])):
+    mkdir(f"{_rs}/{sub}", uid=1001, gid=1001, t=ts("2025-09-12 14:02:11"))
+    for fn, sz in files:
+        node(f"{_rs}/{sub}")[A_CONTENTS].append([fn, T_FILE, 1001, 1001, sz, stat.S_IFREG | 0o644,
+                                                 ts("2025-09-12 14:02:11") + _r.randint(0, 9_000_000), None, None, None])
+print("www01-static files:", sum(1 for _ in walk(node(_rs), _rs)), "bytes:", _tot)
+
+# ---- root's history + hand-off = the borg box (keeps the trail: .bash_history -> README -> .lost+found)
+_GB_ROOT_HIST = """df -h
+df -h /srv/backup
+lsblk
+systemctl list-timers
+systemctl status borg-check.timer
+tail -n 50 /var/log/borg/offsite.log
+du -sh /srv/backup/borg/repos/*
+apt update
+apt list --upgradable
+apt upgrade -y
+reboot
+uptime
+systemctl status qemu-guest-agent
+cat /etc/cron.d/offsite-sync
+cat /usr/local/sbin/offsite-sync
+tail /var/log/borg/check.log
+cat /srv/backup/borg/.ssh/authorized_keys
+crontab -l
+ls -la /root
+aws s3 ls s3://hbx-backup-offsite/bkp-node-04/ --profile backup-s3
+free -m
+journalctl -u borg-check --since -7d
+tail -n 20 /var/log/rsyncd.log
+ls -la /var/backups
+cd /var/tmp/.notes
+ls -la
+less README
+cd
+exit
+"""
+_GB_README = """bkp-node-04 - readme notes (written 2026-10-20, my last week)
+
+borg
+- clients sql01, www01, nas01, smtp01 push over ssh as user borg, one repo each in /srv/backup/borg/repos/<client>
+- their keys are in ~borg/.ssh/authorized_keys, forced to "borg serve --append-only", keep it that way
+- the 2T data disk is sdb1 on /srv/backup. we do NOT have the repo passphrases, the client owners do
+- pushes run between ~01:00 and 02:45, offsite-sync to s3 at 03:15 (/etc/cron.d/offsite-sync, log in /var/log/borg)
+- borg-check.timer checks all repos sunday 05:00, compact runs sunday 06:30 as root (/etc/cron.d/borg-compact)
+
+rsync
+- www01 also pushes its static files to rsyncd (module www01-static) around 02:00
+
+s3
+- offsite-sync uses the backup-s3 profile, keys in ~/.aws. ROTATE THEM, i never did
+
+misc
+- disk alarm is 85% on /srv/backup: run the compact by hand first, then talk to the client owners
+- qemu-guest-agent has to stay running or the hosting panel shows the box as down
+- do not reboot between 01:00 and 03:30, the pushes fail and somebody gets paged
+
+one more thing.
+there is a folder on this box that i never made and nobody could tell me who did:
+  /opt/.cache/.hi
+i did not delete it. look at it before you do.
+"""
+for _p, _txt in (("/root/.bash_history", _GB_ROOT_HIST), ("/var/tmp/.notes/README", _GB_README)):
+    _n = node(_p)
+    if _n is not None:  # visitorlog/install.py keeps the bytes in the node itself
+        _n[A_CONTENTS], _n[A_SIZE], _n[A_REALFILE] = _txt.encode(), len(_txt.encode()), None
+# the visitorlog files carry a fixed 2026-10-20 mtime; the file inside .old cannot be newer than its hand-off date
+
+# ---------------------------------------------------------------- round 8 follow-up
+# less (priority 77) beats more (50) for the pager alternative
+link("/etc/alternatives/pager", "/usr/bin/less", t=IMAGE + 610)
+link("/etc/alternatives/pager.1.gz", "/usr/share/man/man1/less.1.gz", t=IMAGE + 610)
+
+# /var/log/alternatives.log: what update-alternatives wrote at image build and on every vim/less upgrade since,
+# rotated by /etc/logrotate.d/alternatives (monthly, rotate 12, compress, delaycompress, notifempty)
+_ALT = [
+    ("/usr/sbin/rmt", "rmt", "/usr/sbin/rmt-tar", 50, [("/usr/share/man/man8/rmt.8.gz", "rmt.8.gz", "/usr/share/man/man8/rmt-tar.8.gz")]),
+    ("/usr/bin/which", "which", "/usr/bin/which.debianutils", 0,
+     [("/usr/share/man/man1/which.1.gz", "which.1.gz", "/usr/share/man/man1/which.debianutils.1.gz")]
+     + [(f"/usr/share/man/{l}/man1/which.1.gz", f"which.{l}1.gz", f"/usr/share/man/{l}/man1/which.debianutils.1.gz")
+        for l in ("de", "es", "fr", "it", "ja", "pl", "sl")]),
+    ("/usr/bin/awk", "awk", "/usr/bin/mawk", 5, [("/usr/share/man/man1/awk.1.gz", "awk.1.gz", "/usr/share/man/man1/mawk.1.gz"),
+                                                 ("/usr/bin/nawk", "nawk", "/usr/bin/mawk"),
+                                                 ("/usr/share/man/man1/nawk.1.gz", "nawk.1.gz", "/usr/share/man/man1/mawk.1.gz")]),
+    ("/usr/share/man/man7/builtins.7.gz", "builtins.7.gz", "/usr/share/man/man7/bash-builtins.7.gz", 10, []),
+    ("/usr/bin/pager", "pager", "/usr/bin/more", 50, [("/usr/share/man/man1/pager.1.gz", "pager.1.gz", "/usr/share/man/man1/more.1.gz")]),
+    ("/usr/bin/pager", "pager", "/usr/bin/less", 77, [("/usr/share/man/man1/pager.1.gz", "pager.1.gz", "/usr/share/man/man1/less.1.gz")]),
+]
+_VIM_LANGS = ("da", "de", "fr", "it", "ja", "pl", "ru", "tr")
+def _vim_alts(binary, prio):
+    names = ["vi", "view", "ex", "editor"] + (["rview", "vim", "vimdiff", "rvim"] if binary.endswith("basic") else ["rview"])
+    out = []
+    for nm in names:
+        sl = [] if nm in ("vim", "vimdiff", "rvim", "rview") else (
+            [(f"/usr/share/man/{l}/man1/{nm}.1.gz", f"{nm}.{l}.1.gz", f"/usr/share/man/{l}/man1/vim.1.gz") for l in _VIM_LANGS]
+            + [(f"/usr/share/man/man1/{nm}.1.gz", f"{nm}.1.gz", "/usr/share/man/man1/vim.1.gz")])
+        out.append((f"/usr/bin/{nm}", nm, binary, prio, sl))
+    return out
+_ALT += _vim_alts("/usr/bin/vim.tiny", 15) + _vim_alts("/usr/bin/vim.basic", 30)
+def _alt_lines(t, alts, first):
+    out, cur = [], {}
+    for k, (lk, nm, path, prio, sl) in enumerate(alts):
+        ts_ = _gm(t + k * 0.4, "%Y-%m-%d %H:%M:%S")
+        sls = "".join(f" --slave {a} {b} {c}" for a, b, c in sl)
+        out.append((t + k * 0.4, f"update-alternatives {ts_}: run with --install {lk} {nm} {path} {prio}{sls}\n"))
+        if first and (nm not in cur or prio > cur[nm]):
+            cur[nm] = prio
+            out.append((t + k * 0.4 + 0.01, f"update-alternatives {ts_}: link group {nm} updated to point to {path}\n"))
+    return out
+_alog = _alt_lines(IMAGE + 300, _ALT, True)
+for a, b, ups in _runs:
+    pk = {u[0].split(":")[0] for u in ups}
+    alts = []
+    if "vim-tiny" in pk:
+        alts += _vim_alts("/usr/bin/vim.tiny", 15)
+    if "vim" in pk:
+        alts += _vim_alts("/usr/bin/vim.basic", 30)
+    if "less" in pk:
+        alts += [_ALT[5]]
+    if alts:
+        _alog += _alt_lines(a + 6.0, alts, False)
+_alog.sort(key=lambda x: x[0])
+rotated_log("/var/log/alternatives.log", _alog, delay=True)
+
+# last month's failed logins (logrotate.d/btmp: monthly, rotate 1); contents are served live by procdyn
+put("/var/log/btmp.1", b"", gid=43, mode=0o660, t=NOW)
+
+# /var/lib/dpkg/info/<pkg>.* change when dpkg (re)installs the package
+for a, b, _cmd, _by, pk, _auto in _apt_ev:
+    for pkg, _o, _v in pk:
+        nm = pkg.split(":")[0]
+        for fn in (nm, nm + ":amd64"):
+            for ext in ("list", "md5sums", "conffiles", "postinst", "prerm", "postrm", "preinst", "triggers", "shlibs", "symbols"):
+                n_ = node(f"/var/lib/dpkg/info/{fn}.{ext}")
+                if n_ is not None:
+                    n_[A_CTIME] = int(b - 2)

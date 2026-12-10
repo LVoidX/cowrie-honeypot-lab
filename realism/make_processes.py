@@ -26,7 +26,11 @@ for pid, stat, name, t in [
     (53, "I<", "acpi_thermal_pm", "0:00"), (55, "I<", "mld", "0:00"), (56, "I<", "ipv6_addrconf", "0:00"),
     (61, "I<", "kstrp", "0:00"), (67, "I<", "zswap-shrink", "0:00"), (68, "I<", "kworker/u5:0", "0:00"),
     (116, "I<", "ata_sff", "0:00"), (118, "S", "scsi_eh_0", "0:00"), (119, "I<", "scsi_tmf_0", "0:00"),
+    (120, "S", "scsi_eh_1", "0:00"), (121, "I<", "scsi_tmf_1", "0:00"), (122, "S", "scsi_eh_2", "0:00"),
+    (123, "I<", "scsi_tmf_2", "0:00"),
     (148, "S", "jbd2/sda1-8", "0:05"), (149, "I<", "ext4-rsv-conver", "0:00"),
+    # round 8: the 2T backup volume (sdb1 on /srv/backup, mounted after sda1) has its own journal thread
+    (161, "S", "jbd2/sdb1-8", "0:47"), (162, "I<", "ext4-rsv-conver", "0:00"),
 ]:
     K.append({"USER": "root", "PID": pid, "STAT": stat, "VSZ": 0, "RSS": 0, "TIME": t,
               "COMMAND": f"[{name}]", "COMM": name})

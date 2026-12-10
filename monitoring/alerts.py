@@ -266,7 +266,7 @@ def clean_msg(m):
     return m or "(empty)"
 
 
-tr = [e for e in ev if e["kind"] in TRAIL_KINDS]
+tr = [e for e in ev if e["kind"] in TRAIL_KINDS]  # own IP included on purpose: the owner wants trail/visitorlog DMs from his tests too
 ev = [e for e in ev if e["kind"] not in TRAIL_KINDS]
 if tr:
     STAGE = {1: "read the readme note (step 1 of 3, /var/tmp/.notes/README)",

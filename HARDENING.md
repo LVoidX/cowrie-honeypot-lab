@@ -17,6 +17,7 @@ bkp-node-04"). Its report says whether it trusts the box. The same prompt is reu
 | 5 | 2026-12-10 | blind audit #2 | report not kept |
 | 6 | 2026-12-10 | blind audit #3 | report not kept |
 | 7 | 2026-12-10 | blind audit #4 | "tampered with, or not a real ordinary Debian server"; noticeably less sure |
+| 8 | 2026-12-10 | blind audit #5 (the owner) + 2 automated blind audits (a1 hand-off framing, a2 "is this a honeypot") | #5: "do not sign off, likely emulated"; a1 2% trust; a2 99% honeypot (both also read the visitorlog note, now out of scope in audit prompts) |
 
 ## Round 1: scanner shell self-test
 Tells: `!` negation ("!: command not found"), no `shift`/`return` builtins, no sort/xargs/basename/dirname/
@@ -89,3 +90,67 @@ Fixes:
 - SSH idle timeout instead of a fixed 5-minute session cap
 - journal/log coherence: wtmp, logins, cron, borg clients, rsync log, failed logins, network counters
 - `ifconfig` removed (net-tools isn't on Debian 12; its random MAC contradicted `ip`)
+
+## Round 8: blind audits #5 + a1/a2 (system-state half)
+- storage: `stat -f`, `df -i` and `stat %d/%D/%m` come from one mount table (dfmount.statfs); /sys/block + /sys/class/block
+  on the virtio-scsi path (sda 2:0:0:0, sdb 2:0:0:1) with live stat counters, /proc/diskstats, /proc/self/mountinfo
+- one kernel log (sysextra KERNEL_LOG) feeds `journalctl -k` and realism/dmesg.txt: QEMU Q35+ICH9 DMI, root UUID
+  <root-uuid>.., sda/sdb, EXT4 sdb1, no ens3 rename; /proc/cmdline matches; jbd2/sdb1-8 + scsi_eh threads in ps
+- /proc: loadavg/stat (btime, processes from the pid clock)/swaps/net/{tcp,udp,unix} (= ss)/maps/smaps/fd (0 1 2 255),
+  random/boot_id (= journal) + uuid (new per read); /sys/class/net = lo + eth0 with advancing statistics; cpu0-1 only;
+  DMI files; kvm_intel (no kvm_amd/ccp)
+- borg: repos with real segment layout (data/N, BORG_SEG, index/hints/integrity/nonce, dynamic mtimes); borg logs in
+  order with mtimes = last entry; offsite job shows in ps/ss while it runs; rsync tree for www01-static
+- apt/dpkg/unattended-upgrades logs generated from one event list (rotated monthly); adduser non-system; README and
+  root .bash_history match the borg setup (visitorlog pointer kept)
+- sudo writes Debian journal lines (auth failure, N incorrect attempts, COMMAND, session opened/closed) to the
+  visitor's ledger; ssh/sshd -V + banner = deb12u10 / OpenSSL 3.0.20; ping answers from the VCN gateway (0.2-0.5 ms)
+- stat: Birth <= Modify, package files get install-time Change/Birth, relatime-style Access
+- `ls link/` follows the link; df -i crash fixed (flag shadowed inodes())
+
+## Round 8 (shell): a1/a2 shell tells
+- Architecture: `patches/hh_shell.py` (installed to src/cowrie/shell/) holds the shell helpers (arrays stored in environ as
+  `\x1e\x1fA` + `\x1f`-joined items, brace expansion, `${...}` operators, `[[ ]]`, jobs, PIPESTATUS/pipefail, history file,
+  dynamic vars). `patches/shell_r8.py` patches bashparse/honeypot/protocol (versioned stamp: re-patches from `.orig-r8`
+  when the file changes). `patches/r8cmds.py` holds the commands, subclassing stock/sysextra classes instead of editing them.
+- Expansion: `{a,b}`/`{1..10..2}`/`{a..e}`, arrays (`a=(..)`, `a+=`, `${a[@]}`, `${#a[@]}`, `${!a[@]}`, declare -p),
+  `${x:-} ${x:=} ${x#} ${x%} ${x/a/b} ${x^^} ${x,,} ${x:1:2} ${#x} ${!y}`, built-in arrays BASH_VERSINFO/GROUPS/FUNCNAME..,
+  PIPESTATUS (also after simple commands), `$-` = himBHs, PPID/BASH_SUBSHELL/SHELLOPTS/BASHOPTS/PS1, unset/readonly rules
+- `[[ ]]` keyword (only when `]]` follows on the line) with `=~` + BASH_REMATCH, globs, -v/-o etc.; `time`/`time -p`; `type`
+- Builtins: set (-o table, flags, errors), unset -f/-v, history (persisted to ~/.bash_history, `unset HISTFILE` honoured),
+  jobs/wait/fg/bg/disown with `cmd &` -> `[1] pid`, `$!`, `[1]+  Done` at the next prompt (not after `wait`), ulimit (-a table)
+- bash/sh/dash: --version/--help, `-c cmd name args`, scripts with args, dash wording (`sh: 1: x: not found`, Illegal option)
+- Commands: yes (bounded when piped), sleep (fractions/suffixes), gzip/gunzip/zcat (-l, -t, -f), zgrep, cat (all GNU flags,
+  -A/-v notation), dd (operands, suffixes, coreutils stats), curl 7.88.1 (-sS, -f, -w, error (7)/(22) wording + exit codes),
+  wget 1.21.3 (GNU option errors, -q silences errors, IP literal -> Connection refused, exit 4/8), find 4.9.0 (full
+  expression parser, tests/actions incl. -printf/-exec/-delete), chmod -R actually recurses
+- apply.sh: installs hh_shell.py, runs shell_r8.py, registers r8cmds after binstubs; the module-loop sed had a literal
+  newline (only worked because older modules were already registered) -> fixed to an inline `\n`
+- Known limits: `chmod -v/-c` print nothing; zgrep on several files has no `file:` prefixes; find -exec output comes after
+  -print output; /dev/zero reads empty (devices); OpenSSL 3.0.20 (ssh -V) vs libssl3 3.0.11 package; no rotated *.gz logs
+- follow-up (r8b): openssl package installed (from the verified Debian .deb) + `openssl` command (version = libssl3
+  3.0.20-1~deb12u2 = ssh -V string, rand/dgst/passwd/enc -base64); libssl3+openssl and vim/vim-tiny/vim-common/vim-runtime
+  step together in u-u history; /var/lib/dpkg/info/*.list/.md5sums/.conffiles generated from the real .debs (Contents
+  index for the rest), missing package files added to the fs, status carries Conffiles; dpkg -L/-S read the .list files,
+  dpkg -V/--verify checks md5sums + conffiles against what the fs serves, dpkg -p = "not available" (apt system);
+  alternatives.log with content + monthly rotation, pager -> less, btmp.1 (last month); sudo prompt times out after
+  5 min with "sudo: timed out reading password"
+
+## Round 8 (python/perl/devices/kill/tmp) — 2026-12-10
+- New modules (apply.sh loop + import check, before r8cmds): devices, killfix, persist, pyeval, perleval, pyperl.
+- devices: /dev/urandom|random|zero give bytes, /dev/null empty, `> /dev/full` = ENOSPC write error, /dev/stdout|stderr|tty.
+  (r8cmds' dd/cat load later and win; they serve device bytes too.)
+- killfix: kill builtin as mark: EPERM on other uids, "No such process", kill -l/-L tables; /bin/kill procps wording;
+  killall not installed (Debian minimal: psmisc absent).
+- persist: /tmp, /var/tmp, /dev/shm, ~ persist per source IP for 24h (size-capped, var/lib/cowrie/hh-persist), parent
+  dir mtimes bump. Visitor log `>> /tmp/.visitorlog` still yields cowrie.session.file_download (verified).
+- python: `python`/`/usr/bin/python` = not found (127). python3/3.11 = pyeval, a pure AST interpreter (never host eval/exec):
+  exact 3.11.2 banner/--version, REPL with `...` continuation, `_`, ^C KeyboardInterrupt, 3.11 tracebacks + SyntaxError
+  carets, os/sys/subprocess/socket/pty/json/time..., os.system/subprocess -> fake shell, pty.spawn = exec bash,
+  socket connect: external -> ~130 s then TimeoutError (or settimeout), localhost -> ConnectionRefused, files via ActorFS
+  perms; `sum(range(n))` takes realistic time. Unknown pip modules -> ModuleNotFoundError. REPL input logged (cowrie.session.input).
+- perl: own lexer/parser/interpreter (perleval): exact Debian 5.36 `perl -v`, -e/-E/-l/-n/-p/-a/-F/-M/-c, die/syntax-error
+  wording + exit codes, @INC "Can't locate" for non-core modules, system/backticks/exec via fake shell, socket/IO::Socket
+  revshells time out like a filtered egress (~130 s), ^C = 130.
+- Limits: no `match` statement; urlopen doesn't fetch; >400k-step pure loops run until ^C; getpass echoes; perl -i no-op;
+  os.system child errors use bash wording; pkill matches mark's own sshd (binstubs, not changed).

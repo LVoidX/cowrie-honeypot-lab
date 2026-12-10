@@ -15,7 +15,8 @@ class Command_top(HoneyPotCommand):
         procs = list(getattr(self.protocol.user.server, "process", None) or [])
         tot, free, cache, avail = (x / 1024 for x in MEM_KB)
         used = tot - free - cache
-        la = [round(random.uniform(0.0, 0.12), 2) for _ in range(3)]
+        from cowrie.commands.fmtcmds import _loadavg
+        la = list(_loadavg(time.time()))  # = uptime, w, /proc/loadavg
         sy = round(random.uniform(0.0, 3.2), 1)
         out = [f"top - {time.strftime('%H:%M:%S')} up {upstr},  1 user,  load average: {la[0]:.2f}, {la[1]:.2f}, {la[2]:.2f}",
                f"Tasks: {len(procs):3d} total,   1 running, {len(procs) - 1:3d} sleeping,   0 stopped,   0 zombie",

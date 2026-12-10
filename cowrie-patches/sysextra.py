@@ -31,6 +31,7 @@ import struct
 import time
 import traceback
 import uuid as _uuid
+import zlib
 
 from twisted.internet import reactor
 
@@ -44,7 +45,7 @@ commands: dict = {}
 # DATA
 # =====================================================================================================
 KERNEL_FALLBACK = ("6.1.0-21-amd64", "#1 SMP PREEMPT_DYNAMIC Debian 6.1.90-1 (2024-05-03)")
-SYSTEMD_VERSION = "252.22-1~deb12u1"
+SYSTEMD_VERSION = "252.39-1~deb12u2"  # = dpkg status / systemctl --version
 TASKS_LIMIT = 4575
 MEM_KB = (4054744, 2166112, 1328460, 3652120)  # total, free, cache, avail: same as the fake /proc/meminfo / top.py
 SD_PRESET = "enabled"
@@ -656,13 +657,103 @@ from types import SimpleNamespace as _NS
 
 DAY = 86400
 PID_RATE = 0.041  # background pids per second (short-lived helpers that never reach the journal)
-PHIL_FP = "ED25519 SHA256:FXgoEsMMM7luercu+zmBfBvzmJx/09BtQMzML9eHFqY"  # mark@ws-mja, ~mark/.ssh/authorized_keys
+def _ed_fp(seed: str) -> str:
+    """Fingerprint of persona.ed_pub(seed): SHA256 over the key blob, base64 without padding (= ssh-keygen -lf)."""
+    blob = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + hashlib.sha256(seed.encode()).digest()
+    return "ED25519 SHA256:" + _b64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+PHIL_FP = _ed_fp("mark@ws-mja")  # ~mark/.ssh/authorized_keys
 ADMIN_HOSTS = ["10.0.3.14", "10.0.3.14", "10.0.3.14", "10.0.3.22", "10.9.0.6", "10.9.0.6"]
 # (client, ip, minute after 00:00 UTC its nightly `borg create` connects, duration range s, GB sent range)
+# kernel ring buffer of every boot = `dmesg` (realism/dmesg.txt is generated from this list) = `journalctl -k`
+# (round 8: dmesg said i440FX, another root UUID, sd 0:0:0:0 and an ens3 rename; the journal said Q35 and 2:0:0:0)
+KERNEL_LOG = [
+    (0.000000, "Linux version {krel} (debian-kernel@lists.debian.org) (gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40) {kver}"),
+    (0.000000, "Command line: BOOT_IMAGE=/boot/vmlinuz-{krel} root=UUID={rootuuid} ro console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0"),
+    (0.000000, "BIOS-provided physical RAM map:"),
+    (0.000000, "BIOS-e820: [mem 0x0000000000000000-0x000000000009fbff] usable"),
+    (0.000000, "BIOS-e820: [mem 0x000000000009fc00-0x000000000009ffff] reserved"),
+    (0.000000, "BIOS-e820: [mem 0x00000000000f0000-0x00000000000fffff] reserved"),
+    (0.000000, "BIOS-e820: [mem 0x0000000000100000-0x000000007ffdbfff] usable"),
+    (0.000000, "BIOS-e820: [mem 0x000000007ffdc000-0x000000007fffffff] reserved"),
+    (0.000000, "BIOS-e820: [mem 0x00000000b0000000-0x00000000bfffffff] reserved"),
+    (0.000000, "BIOS-e820: [mem 0x00000000fed1c000-0x00000000fed1ffff] reserved"),
+    (0.000000, "BIOS-e820: [mem 0x00000000feffc000-0x00000000feffffff] reserved"),
+    (0.000000, "BIOS-e820: [mem 0x00000000fffc0000-0x00000000ffffffff] reserved"),
+    (0.000000, "BIOS-e820: [mem 0x0000000100000000-0x000000010fffffff] usable"),
+    (0.000000, "NX (Execute Disable) protection: active"),
+    (0.000000, "SMBIOS 2.8 present."),
+    (0.000000, "DMI: QEMU Standard PC (Q35 + ICH9, 2009), BIOS 1.16.2-debian-1.16.2-1 04/01/2014"),
+    (0.000000, "Hypervisor detected: KVM"),
+    (0.000000, "kvm-clock: Using msrs 4b564d01 and 4b564d00"),
+    (0.000001, "kvm-clock: using sched offset of 6120577311 cycles"),
+    (0.000004, "clocksource: kvm-clock: mask: 0xffffffffffffffff max_cycles: 0x1cd42e4dffb, max_idle_ns: 881590591483 ns"),
+    (0.004215, "tsc: Detected 2294.684 MHz processor"),
+    (0.012507, "ACPI: Early table checksum verification disabled"),
+    (0.012566, "ACPI: RSDP 0x00000000000F5A50 000014 (v00 BOCHS )"),
+    (0.012681, "ACPI: MCFG 0x000000007FFE2384 00003C (v01 BOCHS  BXPC     00000001 BXPC 00000001)"),
+    (0.019310, "Memory: 3978312K/4193772K available (14342K kernel code, 2331K rwdata, 9056K rodata, 2796K init, 17384K bss, 215200K reserved, 0K cma-reserved)"),
+    (0.021904, "SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1"),
+    (0.034112, "smp: Bringing up secondary CPUs ..."),
+    (0.034871, "x86: Booting SMP configuration:"),
+    (0.034873, ".... node  #0, CPUs:      #1"),
+    (0.035920, "smp: Brought up 1 node, 2 CPUs"),
+    (0.035922, "smpboot: Max logical packages: 2"),
+    (0.035924, "smpboot: Total of 2 processors activated (9178.73 BogoMIPS)"),
+    (0.209554, "PCI: MMCONFIG for domain 0000 [bus 00-ff] at [mem 0xb0000000-0xbfffffff] (base 0xb0000000)"),
+    (0.229871, "PCI: Using configuration type 1 for base access"),
+    (0.301446, "pci 0000:00:1f.0: quirk: [io  0x0600-0x067f] claimed by ICH6 ACPI/GPIO/TCO"),
+    (0.388217, "clocksource: Switched to clocksource kvm-clock"),
+    (0.512003, "Freeing unused kernel image (initmem) memory: 2796K"),
+    (0.512780, "Run /init as init process"),
+    (0.719832, "ahci 0000:00:1f.2: AHCI 0001.0000 32 slots 2 ports 1.5 Gbps 0x3 impl SATA mode"),
+    (0.721106, "scsi host0: ahci"),
+    (0.721561, "scsi host1: ahci"),
+    (0.722014, "ata1: SATA max UDMA/133 abar m4096@0xfea1a000 port 0xfea1a100 irq 41"),
+    (0.722330, "ata2: SATA max UDMA/133 abar m4096@0xfea1a000 port 0xfea1a180 irq 41"),
+    (0.791118, "scsi host2: Virtio SCSI HBA"),
+    (0.797542, "scsi 2:0:0:0: Direct-Access     QEMU     QEMU HARDDISK    2.5+ PQ: 0 ANSI: 5"),
+    (0.798810, "scsi 2:0:0:1: Direct-Access     QEMU     QEMU HARDDISK    2.5+ PQ: 0 ANSI: 5"),
+    (0.812906, "sd 2:0:0:0: Power-on or device reset occurred"),
+    (0.813221, "sd 2:0:0:1: Power-on or device reset occurred"),
+    (0.813590, "sd 2:0:0:0: [sda] 104857600 512-byte logical blocks: (53.7 GB/50.0 GiB)"),
+    (0.813611, "sd 2:0:0:0: [sda] Write Protect is off"),
+    (0.813640, "sd 2:0:0:0: [sda] Mode Sense: 63 00 00 08"),
+    (0.813702, "sd 2:0:0:0: [sda] Write cache: enabled, read cache: enabled, doesn't support DPO or FUA"),
+    (0.814032, "sd 2:0:0:1: [sdb] 3907029168 512-byte logical blocks: (2.00 TB/1.82 TiB)"),
+    (0.814055, "sd 2:0:0:1: [sdb] Write Protect is off"),
+    (0.814081, "sd 2:0:0:1: [sdb] Mode Sense: 63 00 00 08"),
+    (0.814140, "sd 2:0:0:1: [sdb] Write cache: enabled, read cache: enabled, doesn't support DPO or FUA"),
+    (0.831207, " sda: sda1 sda14 sda15"),
+    (0.831944, "sd 2:0:0:0: [sda] Attached SCSI disk"),
+    (0.835468, " sdb: sdb1"),
+    (0.836017, "sd 2:0:0:1: [sdb] Attached SCSI disk"),
+    (0.990213, "ata1: SATA link down (SStatus 0 SControl 300)"),
+    (0.990518, "ata2: SATA link down (SStatus 0 SControl 300)"),
+    (1.214330, "EXT4-fs (sda1): mounted filesystem with ordered data mode. Quota mode: none."),
+    (3.051227, "Not activating Mandatory Access Control as /sbin/tomoyo-init does not exist."),
+    (3.602281, "EXT4-fs (sda1): re-mounted. Quota mode: none."),
+    (4.204518, "input: Power Button as /devices/LNXSYSTM:00/LNXPWRBN:00/input/input0"),
+    (4.231906, "ACPI: button: Power Button [PWRF]"),
+    (4.389002, "RAPL PMU: API unit is 2^-32 Joules, 0 fixed counters, 10737418240 ms ovfl timer"),
+    (4.402117, "cryptd: max_cpu_qlen set to 1000"),
+    (4.441870, "AVX2 version of gcm_enc/dec engaged."),
+    (4.442031, "AES CTR mode by8 optimization enabled"),
+    (4.911674, "FAT-fs (sda15): Volume was not properly unmounted. Some data may be corrupt. Please run fsck."),
+    (5.303315, "EXT4-fs (sdb1): mounted filesystem with ordered data mode. Quota mode: none."),
+    (5.504426, "audit: type=1400 audit({audit}:2): apparmor=\"STATUS\" operation=\"profile_load\" profile=\"unconfined\" name=\"lsb_release\" pid=331 comm=\"apparmor_parser\""),
+    (6.118215, "NET: Registered PF_PACKET protocol family"),
+]
+
+
 BORG_CLIENTS = [("sql01", "10.40.7.11", 64, (300, 760), (7.0, 13.5)), ("www01", "10.40.7.12", 81, (140, 420), (1.1, 2.6)),
                 ("nas01", "10.40.7.14", 99, (480, 1560), (3.0, 8.5)), ("smtp01", "10.40.7.15", 126, (190, 600), (0.9, 2.2))]
 # /etc/crontab + /etc/cron.d: (weekday 0=Mon..6=Sun|None, day of month|None, hour (-1 = every hour), minute, user,
 # command as cron logs it, run time range s, pids used)
+COMPACT_CMD = ('for r in /srv/backup/borg/repos/*/; do echo "== $(date -Is) compacting $r"; sudo -u borg borg compact '
+               '--info "$r"; done >> /var/log/borg/compact.log 2>&1')
+REPOS = ("sql01", "nas01", "smtp01", "www01")  # glob order of /srv/backup/borg/repos/*/
 CRON_JOBS = [
     (None, None, -1, 17, "root", "cd / && run-parts --report /etc/cron.hourly", (0.004, 0.05), 3),
     (None, None, 3, 10, "root", "test -e /run/systemd/system || SERVICE_MODE=1 /sbin/e2scrub_all -A -r", (0.003, 0.02), 2),
@@ -670,8 +761,7 @@ CRON_JOBS = [
     (6, None, 3, 30, "root", "test -e /run/systemd/system || SERVICE_MODE=1 "
                              "/usr/lib/x86_64-linux-gnu/e2fsprogs/e2scrub_all_cron", (0.003, 0.02), 2),
     (None, None, 6, 25, "root", "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }", (0.2, 1.4), 14),
-    (6, None, 6, 30, "borg", 'for r in /srv/backup/borg/repos/*/; do borg compact "$r"; done >> /var/log/borg/compact.log 2>&1',
-     (140, 900), 16),
+    (6, None, 6, 30, "root", COMPACT_CMD, "compact", 16),
     (6, None, 6, 47, "root", "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.weekly; }", (0.1, 0.8), 6),
     (None, 1, 6, 52, "root", "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.monthly; }", (0.05, 0.3), 4),
 ]
@@ -709,7 +799,7 @@ def _gm_day(day: int):
 
 
 def _client_fp(name: str) -> str:
-    return "ED25519 SHA256:" + _b64.b64encode(hashlib.sha256(("borg-client-key:" + name).encode()).digest()).decode().rstrip("=")
+    return _ed_fp("borg-client-key:" + name)  # = /srv/backup/borg/.ssh/authorized_keys
 
 
 def _pub_ip(r) -> str:
@@ -792,6 +882,7 @@ class History:
         self.rsync: list = []  # (st, en, ref, sent, recv, total)
         self.runs: dict = {}  # service -> [(st, en, ref, bi, cpu_s)]
         self.fails: list = []  # (t, user, ip) failed authentications (btmp)
+        self.cronruns: list = []  # (st, en, ref, bi, user, cmd)
         self._seq = 0
         self.pool = [_pub_ip(random.Random(f"{host}:pool:{i}")) for i in range(260)]
         for bi, (bs, be) in enumerate(self.boots):
@@ -843,18 +934,14 @@ class History:
         add = self.add
         rootuuid = Base.FS_UUIDS["sda1"]
         krel, kver = self.krel, self.kver
-        for dt, msg in [(0.0, f"Linux version {krel} (debian-kernel@lists.debian.org) (gcc-12 (Debian 12.2.0-14) 12.2.0, "
-                              f"GNU ld (GNU Binutils for Debian) 2.40) {kver}"),
-                        (0.0, f"Command line: BOOT_IMAGE=/boot/vmlinuz-{krel} root=UUID={rootuuid} ro console=tty0 "
-                              "console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0"),
-                        (0.0, "DMI: QEMU Standard PC (Q35 + ICH9, 2009), BIOS 1.16.2-debian-1.16.2-1 04/01/2014"),
-                        (0.0, "Hypervisor detected: KVM"),
-                        (0.9, "scsi 2:0:0:0: Direct-Access     QEMU     QEMU HARDDISK    2.5+ PQ: 0 ANSI: 5"),
-                        (0.9, "sd 2:0:0:0: [sda] 104857600 512-byte logical blocks: (53.7 GB/50.0 GiB)"),
-                        (0.9, "sd 2:0:0:1: [sdb] 3907029168 512-byte logical blocks: (2.00 TB/1.82 TiB)"),
-                        (1.0, " sda: sda1 sda14 sda15"), (1.0, " sdb: sdb1"),
-                        (2.6, "EXT4-fs (sda1): mounted filesystem with ordered data mode. Quota mode: none.")]:
-            add(b + dt, "kernel", 0, msg, kern=True)
+        for dt, msg in KERNEL_LOG:
+            if dt > 3.0:
+                continue  # after switch-root: interleaved with systemd below
+            add(b + dt, "kernel", 0, msg.format(krel=krel, kver=kver, rootuuid=rootuuid, audit=f"{b + dt - 0.02:.3f}"), kern=True)
+        for dt, msg in KERNEL_LOG:
+            if dt > 3.0:
+                add(b + dt, "kernel", 0, msg.format(krel=krel, kver=kver, rootuuid=rootuuid, audit=f"{b + dt - 0.02:.3f}"),
+                    kern=True)
         add(b + 3.1, "systemd", 1, f"systemd {SYSTEMD_VERSION} running in system mode (+PAM +AUDIT +SELINUX +APPARMOR +IMA "
                                    "+SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN "
                                    "+IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 "
@@ -864,7 +951,6 @@ class History:
         add(b + 3.2, "systemd", 1, f"Hostname set to <{self.host}>.")
         add(b + 3.9, "systemd", 1, "Queued start job for default target multi-user.target.")
         add(b + 4.2, "systemd-journald", 187, "Journal started", "systemd-journald.service")
-        add(b + 5.3, "kernel", 0, "EXT4-fs (sdb1): mounted filesystem with ordered data mode. Quota mode: none.", kern=True)
         add(b + 5.4, "systemd", 1, "Mounted srv-backup.mount - /srv/backup.", "srv-backup.mount")
         for u in UNITS:
             if u["kind"] == "service" and u.get("pid") and not u.get("dynamic"):
@@ -909,18 +995,13 @@ class History:
         add(t + 1.9, "systemd-journald", 187, "Journal stopped", "systemd-journald.service")
 
     def _borg(self, bi, bs, end, D, day):
-        r = random.Random(f"{self.host}:borg:{day}")
         tot = 0
-        for name, ip, m0, dur, gb in BORG_CLIENTS:
-            st = D + m0 * 60 + r.uniform(-540, 540)
-            du = r.uniform(*dur)
-            nb = int(r.uniform(*gb) * 1e9)
-            port = r.randint(32768, 60999)
+        for name, ip, st, du, nb, port, cpu in borg_night(self.host, day):
             if not (bs + 600 <= st and st + du <= end - 30):
                 continue
             self.sessions.append(dict(st=st, en=st + du, user="borg", uid=1001, home="/srv/backup/borg", host=ip,
                                       port=port, auth="publickey", fp=_client_fp(name), bi=bi, kind="borg",
-                                      key=("b", day, name), down=False, cpu=du * r.uniform(0.18, 0.4), sudo=[]))
+                                      key=("b", day, name), down=False, cpu=cpu, sudo=[], client=name))
             if bi == len(self.boots) - 1:
                 self.xin.append((st + 1.5, st + du - 1, nb))
             tot += nb
@@ -935,9 +1016,12 @@ class History:
                 continue
             for hh in (range(24) if h < 0 else (h,)):
                 t = D + hh * 3600 + m * 60 + 1 + r.uniform(0.003, 0.08)
-                if dur is None:  # offsite-sync: uploads what the clients sent tonight
-                    nb = int(nightly * r.uniform(0.80, 0.96))
-                    d = max(200.0, nb / r.uniform(19e6, 46e6))
+                if dur is None:  # offsite-sync: uploads what the clients sent tonight (own rng: = offsite.log)
+                    t, d, nb = offsite_run(self.host, day, nightly)
+                elif dur == "compact":
+                    cr = compact_runs(self.host, day)
+                    t = cr[0][0] - 0.02
+                    nb, d = 0, cr[-1][1] - t + 0.4
                 else:
                     nb, d = 0, r.uniform(*dur)
                 if not (bs + 60 <= t and t + d <= end - 3):
@@ -946,7 +1030,12 @@ class History:
                 uid = 1001 if user == "borg" else 0
                 add(t, "CRON", ref, f"pam_unix(cron:session): session opened for user {user}(uid={uid}) by (uid=0)", "cron.service")
                 add(t + 0.0004, "CRON", ref, f"({user}) CMD ({cmd})", "cron.service")
+                if dur == "compact":
+                    for k, (a, b, repo) in enumerate(cr):
+                        sudo_lines(add, a, b, (ref, 2 + 3 * k), "root", 0, "borg", 1001, "/",
+                                   f"/usr/bin/borg compact --info /srv/backup/borg/repos/{repo}/", "cron.service")
                 add(t + d, "CRON", ref, f"pam_unix(cron:session): session closed for user {user}", "cron.service")
+                self.cronruns.append((t, t + d, ref, bi, user, cmd))
                 if nb and bi == len(self.boots) - 1:
                     self.xout.append((t + 4, t + d - 2, nb))
 
@@ -1040,6 +1129,10 @@ class History:
                 cpu = run * r.uniform(0.86, 0.97) if base > 60 else run * r.uniform(0.004, 0.02)
                 self.runs.setdefault(n, []).append((t, t + run, ref, bi, cpu))
                 add(t, "systemd", 1, f"Starting {n} - {d}...", n)
+                if n == "borg-check.service":
+                    for k, (repo, a, b) in enumerate(check_parts(self.host, t, run)):
+                        sudo_lines(add, a, b, (ref, 1 + 8 * k), "root", 0, "borg", 1001, "/",
+                                   f"/usr/bin/borg check --repository-only --info /srv/backup/borg/repos/{repo}/", n)
                 add(t + run, "systemd", 1, f"{n}: Deactivated successfully.", n)
                 add(t + run, "systemd", 1, f"Finished {n} - {d}.", n)
                 if base > 60:
@@ -1220,6 +1313,14 @@ def mgr_flags(s, sessions):
     return start, stop
 
 
+def sudo_lines(add, a, b, pid, user, uid, ruser, ruid, pwd, cmd, unit, tty=None):
+    """Debian sudo journal lines of one successful sudo run from a (to b)."""
+    add(a, "sudo", pid, f"{user:>8} : {'TTY=' + tty + ' ; ' if tty else ''}PWD={pwd} ; USER={ruser} ; COMMAND={cmd}", unit, 5)
+    add(a + 0.002, "sudo", pid, f"pam_unix(sudo:session): session opened for user {ruser}(uid={ruid}) by {user}(uid={uid})", unit)
+    if b is not None:
+        add(b, "sudo", pid, f"pam_unix(sudo:session): session closed for user {ruser}", unit)
+
+
 def session_lines(s, P, emit, start_mgr, stop_mgr, r):
     """journal lines of one ssh login: P(k) = pid of the session's k-th process (0 = sshd [priv], 2 = systemd --user,
     3 = (sd-pam), 6 = sshd user@tty). Session numbers are '{S}', sudo ttys '{T}' (filled per visitor)."""
@@ -1342,14 +1443,178 @@ def _prewarm():
 
 
 
-def init_login_pid(proto) -> None:
-    """Called when a session starts (procdyn.attach): its sshd pids follow the box's pid history."""
+# ---------------------------------------------------------------- shared pid clock (round 8, 2026-12-10)
+# One pid counter per visitor IP for the running boot: every pid this visitor's sessions take (sshd/login block,
+# shells, commands) is base + n, base = where the box's pid history stands at that moment (place()), n = pids the
+# visitor took before. History pids after such an allocation move up by the allocations below them (shift()), so
+# journal CRON[pid]s, wtmp, rsyncd.log and ps stay monotonic with $$, $PPID, ss and new commands. Persisted in
+# var/lib/hh-pidclock.json (per boot+IP, pruned after 14 idle days); also holds journal lines sessions added (sudo).
+import json as _json
+import os as _os
+import atexit as _atexit
+
+_PC_FILE = "var/lib/hh-pidclock.json"
+_PC = {"loaded": False, "data": {}, "saved": 0.0, "pending": False}
+_PC_LOCK = _threading.RLock()
+
+
+def _pc_load():
+    if _PC["loaded"]:
+        return
+    _PC["loaded"] = True
+    try:
+        with open(_PC_FILE) as f:
+            d = _json.load(f)
+        if isinstance(d, dict):
+            cut = time.time() - 14 * DAY
+            _PC["data"] = {k: v for k, v in d.items() if isinstance(v, dict) and v.get("t", 0) > cut}
+    except Exception:
+        pass
+
+
+def _pc_save():
+    _PC["pending"] = False
+    try:
+        with _PC_LOCK:
+            txt = _json.dumps(_PC["data"], separators=(",", ":"))
+        tmp = _PC_FILE + ".tmp"
+        _os.makedirs(_os.path.dirname(_PC_FILE), exist_ok=True)
+        with open(tmp, "w") as f:
+            f.write(txt)
+        _os.replace(tmp, _PC_FILE)
+        _PC["saved"] = time.time()
+    except Exception:
+        pass
+
+
+def _pc_dirty():
+    if _PC["pending"]:
+        return
+    _PC["pending"] = True
+    try:
+        reactor.callLater(3, _pc_save)
+    except Exception:
+        _pc_save()
+
+
+_atexit.register(lambda: _PC["loaded"] and _pc_save())
+
+
+def _pc_ip(proto) -> str:
+    return str(getattr(proto, "clientIP", None) or getattr(proto, "realClientIP", "127.0.0.1"))
+
+
+def _pc_entry(proto, create=True):
+    _pc_load()
+    _host, b0 = _host_boot(proto)
+    key = f"{int(b0)}|{_pc_ip(proto)}"
+    e = _PC["data"].get(key)
+    if e is None and create:
+        e = _PC["data"][key] = {"b": [], "s": {}, "j": [], "t": time.time()}
+    return e
+
+
+def _pc_shift_fn(proto):
+    """p -> p + allocations below p (unshifted history pid of the running boot)."""
+    e = _pc_entry(proto, create=False)
+    if not e or not e["b"]:
+        return None
+    bases, cum, n = [], [], 0
+    for b, c in e["b"]:
+        n += c
+        bases.append(b)
+        cum.append(n)
+
+    def f(p):
+        if not isinstance(p, int) or p < 455:
+            return p
+        i = _bisect.bisect_left(bases, p)
+        return p + (cum[i - 1] if i else 0)
+    return f, len(e["b"]), n
+
+
+def shift_pid(proto, p, t=None):
+    """A history pid as this visitor sees it (t = when the process ran; only the running boot moves)."""
     try:
         host, b0 = _host_boot(proto)
+        if t is not None and t < b0:
+            return p
+        f = _pc_shift_fn(proto)
+        return f[0](p) if f else p
+    except Exception:
+        return p
+
+
+def alloc_pids(proto, n: int = 1, t: float | None = None) -> int:
+    """First of n fresh consecutive pids for this visitor at time t (now)."""
+    host, b0 = _host_boot(proto)
+    t = time.time() if t is None else t
+    H = history(host, b0, t)
+    base = H.place(t) if t >= b0 else 30000
+    with _PC_LOCK:
+        e = _pc_entry(proto)
+        runs = e["b"]
+        k = sum(c for _b, c in runs)
+        if runs and base < runs[-1][0]:
+            base = runs[-1][0]
+        if runs and runs[-1][0] == base:
+            runs[-1][1] += n
+        else:
+            runs.append([base, n])
+        e["t"] = t
+    _pc_dirty()
+    return base + k
+
+
+def login_pid_at(proto, st: float):
+    """sshd [priv] pid of this visitor's earlier login that started at st (None if unknown)."""
+    e = _pc_entry(proto, create=False)
+    if not e:
+        return None
+    best = None
+    for k, v in e["s"].items():
+        try:
+            d = abs(float(k) - st)
+        except ValueError:
+            continue
+        if d <= 5 and (best is None or d < best[0]):
+            best = (d, v)
+    return best[1] if best else None
+
+
+def journal_add(proto, lines):
+    """Journal lines a session caused (sudo): [(t, ident, pid, msg, unit, prio)], kept for this visitor."""
+    try:
+        with _PC_LOCK:
+            e = _pc_entry(proto)
+            e["j"].extend([list(x) for x in lines])
+            del e["j"][:-400]
+            e["t"] = time.time()
+        _pc_dirty()
+        v = proto.__dict__.get("_hh_visit")
+        if v is not None:
+            v._lines = None
+    except Exception:
+        pass
+
+
+def init_login_pid(proto) -> None:
+    """Called when a session starts (procdyn.attach): sshd [priv] .. sshd user@pts take 7 pids from the pid clock;
+    every later pid of the session (shells, commands) comes from the same clock."""
+    try:
         lt = float(getattr(proto, "logintime", 0) or time.time())
-        p = history(host, b0, lt).place(lt) + 6
+        first = alloc_pids(proto, 7, max(lt, time.time() - 5))
+        with _PC_LOCK:
+            _pc_entry(proto)["s"][f"{lt:.1f}"] = first
+        p = first + 6
         proto.login_pid = p
         proto.last_pid = p
+
+        def _next(proto=proto):
+            pid = alloc_pids(proto, 1)
+            proto.last_pid = pid
+            return pid
+        proto.next_pid = _next
     except Exception:
         pass
 
@@ -1397,7 +1662,8 @@ class Visit:
             r = random.Random(f"{host}:real:{int(st)}")
             vis.append(dict(st=st, en=en, user=u, uid=self.uid, home=self.home, host=ip, port=r.randint(40000, 64999),
                             auth="password", fp="", bi=cur_bi, kind="real", key=("r", i), down=False, sudo=[],
-                            cpu=0.0 if en == "gone" else (en - st) * 0.003, pid=H.place(st)))
+                            cpu=0.0 if en == "gone" else (en - st) * 0.003,
+                            pid=login_pid_at(proto, st) or shift_pid(proto, H.place(st), st)))
         cur = dict(st=lt - 0.25, en=None, user=self.user, uid=self.uid, home=self.home, host=self.ip, port=self.port,
                    auth="password", fp="", bi=cur_bi, kind="cur", key=("cur",), down=False, sudo=[], cpu=0.0, pid=lp - 6)
         vis.append(cur)
@@ -1428,20 +1694,27 @@ class Visit:
         self.login_pid = lp
         self._vis, self._host, self._lines, self._times = vis, host, None, None
 
+    def _ledger_ver(self):
+        e = _pc_entry(self.proto, create=False)
+        return (len(e["b"]), sum(c for _b, c in e["b"]), len(e["j"])) if e else None
+
     @property
     def lines(self):
-        if self._lines is None:
+        if self._lines is None or getattr(self, "_lv", None) != self._ledger_ver():
             self._build()
         return self._lines
 
     @property
     def times(self):
-        if self._times is None:
-            self._build()
+        self.lines
         return self._times
 
     def _build(self):
         H, num, tty, sess, host, vis = self.H, self.num, self.tty, self.sessions, self._host, self._vis
+        self._lv = self._ledger_ver()
+        sh = _pc_shift_fn(self.proto)
+        sh = sh[0] if sh else None
+        cb = H.boots[-1][0]
         extra = []
 
         def emit(t, ident, pid, msg, unit=None, prio=6, sk=None):
@@ -1463,7 +1736,12 @@ class Visit:
                     msg = msg.replace("{T}", tty.get(sk, "pts/0"))
                 unit = e[4].replace("{S}", n) if e[4] else e[4]
                 e = (e[0], e[1], e[2], msg, unit, e[5], e[6], sk)
+            if sh is not None and e[0] >= cb and isinstance(e[2], int) and e[2] >= 455:
+                e = (e[0], e[1], sh(e[2])) + tuple(e[3:])
             lines.append(e)
+        e0 = _pc_entry(self.proto, create=False)
+        for t, ident, pid, msg, unit, prio in (e0["j"] if e0 else []):
+            lines.append((t, ident, pid, msg, unit, False, prio, None))
         for e in extra:
             sk = e[7]
             if sk is not None:
@@ -1491,7 +1769,7 @@ class Visit:
                 en = _Down(self.H.boots[s["bi"]][1])
             else:
                 en = s["en"]
-            pid = (s["ref"].pid if "ref" in s else s.get("pid", 0)) + 6
+            pid = (shift_pid(self.proto, s["ref"].pid, s["st"]) if "ref" in s else s.get("pid", 0)) + 6
             out.append((s["st"], en, s["user"], self.tty.get(s["key"], "pts/0"), s["host"], pid))
         out.sort(key=lambda x: -x[0])
         return out
@@ -1565,7 +1843,7 @@ def rsyncd_log(proto, now: float | None = None):
                 last = max(last, bt)
         if day in known:
             st, en, ref, sent, recv, tot = known[day]
-            pid = ref.pid
+            pid = shift_pid(proto, ref.pid, st)
         else:
             st, du, sent, recv = _rsync_night(host, day)
             en = st + du
@@ -1595,6 +1873,582 @@ def btmp_records(proto, now: float | None = None):
     g = time.gmtime(now)
     since = calendar.timegm((g.tm_year, g.tm_mon, 1, 0, 0, 0))
     return sorted(f for f in H.fails if since <= f[0] <= now), since
+
+
+# ---------------------------------------------------------------- borg repos + logs (round 8, 2026-12-10)
+# One model for /var/log/borg/{offsite,check,compact}.log, the repo trees under /srv/backup/borg/repos (segment
+# numbers only grow, segment mtimes fall inside that client's nightly session, index/hints/integrity right after the
+# session or compaction that committed them), the journal (CRON / borg-check.service / sudo) and ps/ss while a job
+# runs. Pure functions of hostname + time, so every session sees the same past.
+REPO_INIT = calendar.timegm((2025, 3, 19, 13, 58, 54))  # borg init (persona: T_USERS + 2000)
+OFFSITE_FROM = calendar.timegm((2025, 3, 19, 0, 0, 0))  # /etc/cron.d/offsite-sync written 2025-03-18 16:31
+JOBS_FROM = calendar.timegm((2025, 3, 18, 16, 30, 0))  # borg-check.timer / borg-compact cron installed
+REPO_TARGET = {"sql01": 824, "nas01": 759, "smtp01": 298, "www01": 331}  # live segments on 2026-12-10 (= du -sh)
+REPO_STORE = {"sql01": 0.17, "nas01": 0.22, "smtp01": 0.42, "www01": 0.36}  # stored share of what a client sends
+SEG_MAX = 524_288_000
+S3_IP = "52.218.97.235"  # s3.eu-west-1.amazonaws.com
+
+
+def borg_night(host: str, day: int):
+    """[(client, ip, start, duration, bytes sent, port, cpu s)] of the nightly `borg create` pushes."""
+    r = random.Random(f"{host}:borg:{day}")
+    out = []
+    for name, ip, m0, dur, gb in BORG_CLIENTS:
+        st = day * DAY + m0 * 60 + r.uniform(-540, 540)
+        du = r.uniform(*dur)
+        nb = int(r.uniform(*gb) * 1e9)
+        port = r.randint(32768, 60999)
+        out.append((name, ip, st, du, nb, port, du * r.uniform(0.18, 0.4)))
+    return out
+
+
+def offsite_run(host: str, day: int, nightly: int | None = None):
+    """(cron start, duration, bytes uploaded) of the 03:15 offsite-sync."""
+    r = random.Random(f"{host}:offsite:{day}")
+    t = day * DAY + 3 * 3600 + 15 * 60 + 1 + r.uniform(0.003, 0.08)
+    if nightly is None:
+        nightly = sum(x[4] for x in borg_night(host, day))
+    d = r.uniform(420, 720)
+    return t, d, int(nightly * r.uniform(0.05, 0.11))
+
+
+def compact_runs(host: str, day: int):
+    """[(start, end, repo)] of the Sunday 06:30 compaction, one repo after the other."""
+    r = random.Random(f"{host}:compact:{day}")
+    t = day * DAY + 6 * 3600 + 30 * 60 + 1 + r.uniform(0.02, 0.09)
+    out = []
+    for name in REPOS:
+        d = r.uniform(18, 70) * (REPO_TARGET[name] / 300.0) ** 0.5
+        out.append((t + 0.004, t + d, name))
+        t += d + r.uniform(0.01, 0.05)
+    return out
+
+
+def check_parts(host: str, t: float, run: float):
+    """[(repo, start, end)] inside one borg-check.service run of length run."""
+    r = random.Random(f"{host}:chk:{int(t)}")
+    w = [REPO_TARGET[n] * r.uniform(0.85, 1.15) for n in REPOS]
+    tot = sum(w)
+    out, a = [], t + 0.05
+    for n, x in zip(REPOS, w):
+        b = a + (run - 0.3) * x / tot
+        out.append((n, a, b))
+        a = b + 0.01
+    return out
+
+
+def check_runs(host: str, t0: float, t1: float):
+    """borg-check.service runs (start, end) before the journal begins (= History._timers, no boot limits)."""
+    u = next((x for x in UNITS if x["name"] == "borg-check.timer"), None)
+    if u is None:
+        return []
+    out = []
+    for t in timer_fires(host, u, t0, t1, None):
+        r = random.Random(f"{host}:run:borg-check.service:{int(t)}")
+        out.append((t, t + 2477 * r.uniform(0.84, 1.22)))
+    return out
+
+
+def _isots(t: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(t))
+
+
+class Repos:
+    """Event history of the four repos (built once per History)."""
+
+    def __init__(self, H):
+        self.H = H
+        host = H.host
+        today = int(H.upto // DAY)
+        jb = H.boots[0][0]
+        down = [(H.boots[i][1], H.boots[i + 1][0]) for i in range(len(H.boots) - 1)]
+        # pushes: History's sessions inside the journal, borg_night() before it
+        pushes = {n: [] for n in REPOS}
+        for d in range(int(REPO_INIT // DAY) + 1, today + 1):
+            for name, ip, st, du, nb, port, cpu in borg_night(host, d):
+                if st + du < jb:
+                    pushes[name].append((st, st + du, nb))
+        for s in H.sessions:
+            if s["kind"] == "borg" and s.get("client") in pushes:
+                pushes[s["client"]].append((s["st"], s["en"], int(next((x[4] for x in borg_night(host, int(s["st"] // DAY))
+                                                                          if x[0] == s["client"]), 5e9))))
+        self.compacts = []  # (start, end, repo)
+        for d in range(int(JOBS_FROM // DAY) + 1, today + 1):
+            if (d + 3) % 7 == 6:
+                for st, en, name in compact_runs(host, d):
+                    if not any(a <= st <= b for a, b in down):
+                        self.compacts.append((st, en, name))
+        self.checks = [x for x in check_runs(host, JOBS_FROM, jb)]
+        self.checks += [(a, b) for a, b, _ref, _bi, _cpu in H.runs.get("borg-check.service", [])]
+        self.checks.sort()
+        self.ev = {}
+        for name in REPOS:
+            ev = [(st, en, "push", nb) for st, en, nb in pushes[name]]
+            ev += [(st, en, "compact", 0) for st, en, n in self.compacts if n == name]
+            ev.sort()
+            self.ev[name] = self._replay(name, ev)
+        self._cache: dict = {}
+
+    def _replay(self, name, ev):
+        """Expand events into steps: (t_done, [(num, size, mtime) added], [nums removed], idx_t, freed_bytes)."""
+        r = random.Random(f"{self.H.host}:repo:{name}")
+        live: dict = {}
+        nxt = 1
+        steps = []
+        span = max(1.0, calendar.timegm((2026, 12, 10, 0, 0, 0)) - REPO_INIT)
+        for st, en, kind, nb in ev:
+            if kind == "push":
+                stored = nb * REPO_STORE[name] * r.uniform(0.6, 1.4)
+                k = max(1, int(stored // SEG_MAX) + 1)
+                add = []
+                for i in range(k):
+                    size = r.randint(500_000_000, SEG_MAX + 1200) if i < k - 1 else r.randint(3_000_000, 380_000_000)
+                    mt = st + 4 + (en - st - 6) * (i + 1) / k + r.uniform(-1, 0)
+                    add.append((nxt, size, mt))
+                    nxt += 1
+                for a in add:
+                    live[a[0]] = a
+                steps.append((en - r.uniform(0.3, 1.8), add, [], en - r.uniform(0.2, 0.9), 0))
+            else:
+                target = REPO_TARGET[name] * (0.12 + 0.88 * (st - REPO_INIT) / span)
+                keep = r.uniform(0.3, 0.6)
+                nums = sorted(live)
+                pool = nums[:-12] if len(nums) > 12 else []
+                m = int(max(0.0, len(live) - target) / (1 - keep)) + r.randint(1, 6)
+                m = min(m, len(pool))
+                victims = sorted(r.sample(pool[: max(m, int(len(pool) * 0.8))], m)) if m else []
+                vbytes = sum(live[v][1] for v in victims)
+                newb = int(vbytes * keep)
+                add = []
+                k = max(1, -(-newb // SEG_MAX)) if victims else 0
+                for i in range(k):
+                    size = min(SEG_MAX + 900, newb - i * 500_000_000) if i == k - 1 else r.randint(500_000_000, SEG_MAX)
+                    add.append((nxt, max(size, 1_200_000), st + (en - st) * (i + 1) / (k + 1)))
+                    nxt += 1
+                for v in victims:
+                    live.pop(v, None)
+                for a in add:
+                    live[a[0]] = a
+                steps.append((en - 0.2, add, victims, en - 0.1, max(0, vbytes - newb)))
+        return steps
+
+    def state(self, name, now):
+        """(live {num: (num, size, mtime)}, last segment, index time, dir mtimes {dirno: t}) at now."""
+        steps = self.ev[name]
+        n = _bisect.bisect_right([s[0] for s in steps], now) if steps else 0
+        key = (name, n)
+        if key in self._cache:
+            return self._cache[key]
+        live, dirs, last, idx_t = {}, {}, 0, REPO_INIT
+        for t, add, rem, it, _f in steps[:n]:
+            for v in rem:
+                if v in live:
+                    dirs[v // 1000] = t
+                    del live[v]
+            for a in add:
+                live[a[0]] = a
+                dirs[a[0] // 1000] = max(dirs.get(a[0] // 1000, 0), a[2])
+                last = max(last, a[0])
+            idx_t = it
+        if len(self._cache) > 64:
+            self._cache.clear()
+        res = (live, last, idx_t, dirs)
+        self._cache[key] = res
+        return res
+
+    def last_seg(self, name, t):
+        return self.state(name, t)[1]
+
+    def freed(self, name, t_end):
+        for t, _a, _r, _it, f in self.ev[name]:
+            if abs(t - (t_end - 0.2)) < 0.01:
+                return f
+        return 0
+
+
+def repos(H) -> Repos:
+    rp = H.__dict__.get("_repos")
+    if rp is None:
+        rp = H.__dict__["_repos"] = Repos(H)
+    return rp
+
+
+def _gb(n: int) -> str:
+    """borg format_file_size (decimal, 2 decimals)."""
+    for unit, f in (("TB", 1e12), ("GB", 1e9), ("MB", 1e6), ("kB", 1e3)):
+        if n >= f:
+            return f"{n / f:.2f} {unit}"
+    return f"{n} B"
+
+
+def borg_log(proto, name: str, now: float | None = None):
+    """(bytes, mtime) of /var/log/borg/<name> as of now."""
+    host, b0 = _host_boot(proto)
+    now = time.time() if now is None else now
+    H = history(host, b0, now)
+    rp = repos(H)
+    out = []  # (t, text)
+    if name == "offsite.log":
+        jb = H.boots[0][0]
+        runs = [(a, b) for a, b, _r, _bi, _u, cm in H.cronruns if "offsite-sync" in cm]
+        for day in range(int(OFFSITE_FROM // DAY), int(jb // DAY) + 1):
+            t, d, _nb = offsite_run(host, day)
+            if t + d < jb:
+                runs.append((t, t + d))
+        runs.sort()
+        for st, en in runs:
+            if st + 0.01 <= now:
+                out.append((st + 0.01, f"{_isots(st + 0.01)} offsite-sync start\n"))
+            if en - 0.04 <= now:
+                out.append((en - 0.04, f"{_isots(en - 0.04)} offsite-sync done\n"))
+    elif name == "check.log":
+        for st, en in rp.checks:
+            for repo, a, b in check_parts(host, st, en - st):
+                if a > now:
+                    break
+                out.append((a, f"== {_isots(a)} checking /srv/backup/borg/repos/{repo}/\nStarting repository check\n"))
+                mid = a + (b - a) * 0.93
+                if mid <= now:
+                    out.append((mid, f"finished segment check at segment {rp.last_seg(repo, a)}\n"
+                                     "Starting repository index check\n"))
+                if b <= now:
+                    out.append((b, "Index object count match.\nFinished full repository check, no problems found.\n"))
+    elif name == "compact.log":
+        for st, en, repo in rp.compacts:
+            if st > now:
+                break
+            out.append((st, f"== {_isots(st)} compacting /srv/backup/borg/repos/{repo}/\n"))
+            if en <= now:
+                out.append((en - 0.2, f"compaction freed about {_gb(rp.freed(repo, en))} repository space.\n"))
+    else:
+        return b"", now
+    out.sort(key=lambda x: x[0])
+    return "".join(x[1] for x in out).encode(), (out[-1][0] if out else JOBS_FROM)
+
+
+def running_jobs(proto, now: float | None = None):
+    """Processes of jobs running right now: [dict(pid, ppid, user, uid, args, start, cpu, rss, vsz, stat, sock)]."""
+    host, b0 = _host_boot(proto)
+    now = time.time() if now is None else now
+    H = history(host, b0, now)
+    out = []
+
+    def P(pid, ppid, user, args, start, vsz=7000, rss=3500, stat="S", sock=None):
+        uid = {"root": 0, "borg": 1001}.get(user, 0)
+        out.append(dict(pid=shift_pid(proto, pid, start), ppid=shift_pid(proto, ppid, start) if ppid > 454 else ppid,
+                        user=user, uid=uid, args=args, start=start, vsz=vsz, rss=rss, stat=stat, sock=sock))
+
+    for st, en, ref, bi, user, cmd in H.cronruns:
+        if not (st <= now < en) or bi != len(H.boots) - 1:
+            continue
+        p = ref.pid
+        if "offsite-sync" in cmd:
+            P(p, 382, "root", "/usr/sbin/CRON -f", st, 8228, 2844)
+            P(p + 1, p, "root", f"/bin/sh -c {cmd}", st, 2576, 900, "Ss")
+            P(p + 2, p + 1, "root", "/bin/bash /usr/local/sbin/offsite-sync", st, 7264, 3388)
+            P(p + 4, p + 2, "root", "/usr/local/aws-cli/v2/2.15.30/dist/aws s3 sync /srv/backup/borg/repos "
+                                    "s3://hbx-backup-offsite/bkp-node-04/ --profile backup-s3 --only-show-errors "
+                                    "--storage-class STANDARD_IA", st + 0.02, 1312480, 151236, "Sl",
+              sock=(S3_IP, 443, random.Random(int(st)).randint(40000, 60999)))
+        elif "compacting" in cmd:
+            P(p, 382, "root", "/usr/sbin/CRON -f", st, 8228, 2844)
+            P(p + 1, p, "root", f"/bin/sh -c {cmd}", st, 2576, 900, "Ss")
+            for k, (a, b, repo) in enumerate(compact_runs(host, int(st // DAY))):
+                if a <= now < b:
+                    P(p + 2 + 3 * k, p + 1, "root", f"sudo -u borg borg compact --info /srv/backup/borg/repos/{repo}/", a, 10804, 5560)
+                    P(p + 3 + 3 * k, p + 2 + 3 * k, "borg", f"/usr/bin/python3 /usr/bin/borg compact --info "
+                                                           f"/srv/backup/borg/repos/{repo}/", a + 0.01, 211836, 78104, "D")
+    for st, en, ref, bi, _cpu in H.runs.get("borg-check.service", []):
+        if st <= now < en and bi == len(H.boots) - 1:
+            p = ref.pid
+            P(p, 1, "root", "/bin/bash /usr/local/sbin/borg-check-all", st, 7264, 3300, "SNs")
+            for k, (repo, a, b) in enumerate(check_parts(host, st, en - st)):
+                if a <= now < b:
+                    P(p + 1 + 8 * k, p, "root", f"sudo -u borg borg check --repository-only --info /srv/backup/borg/repos/{repo}/",
+                      a, 10804, 5490, "SN")
+                    P(p + 2 + 8 * k, p + 1 + 8 * k, "borg", "/usr/bin/python3 /usr/bin/borg check --repository-only --info "
+                                                            f"/srv/backup/borg/repos/{repo}/", a + 0.01, 98112, 61220, "DN")
+    for s in H.sessions:
+        if s["kind"] == "borg" and s["st"] <= now < s["en"] and s["bi"] == len(H.boots) - 1:
+            p = s["ref"].pid
+            P(p, 397, "root", "sshd: borg [priv]", s["st"], 16644, 10620, "Ss")
+            P(p + 6, p, "borg", "sshd: borg@notty", s["st"] + 0.1, 16984, 6700, "S",
+              sock=(s["host"], s["port"], 22))
+            P(p + 7, p + 6, "borg", f"/usr/bin/python3 /usr/bin/borg serve --restrict-to-path /srv/backup/borg/repos/"
+                                    f"{s.get('client', 'sql01')} --append-only", s["st"] + 0.15, 104200, 71836, "Ss")
+    return out
+
+
+# ---------------------------------------------------------------- /proc, /sys and repo contents (round 8)
+CMDLINE_TAIL = "ro console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0"
+
+
+def kernel_cmdline() -> str:
+    krel = CowrieConfig.get("shell", "kernel_version", fallback=KERNEL_FALLBACK[0])
+    return f"BOOT_IMAGE=/boot/vmlinuz-{krel} root=UUID={Base.FS_UUIDS['sda1']} {CMDLINE_TAIL}"
+
+
+def _uptime(proto, now):
+    host, b0 = _host_boot(proto)
+    return max(1.0, now - b0), b0
+
+
+def proc_loadavg(proto) -> bytes:
+    from cowrie.commands.fmtcmds import _loadavg
+    now = time.time()
+    a, b, c = _loadavg(now)
+    nj = len(running_jobs(proto, now))
+    last = int(getattr(proto, "last_pid", 0) or 0)
+    return f"{a:.2f} {b:.2f} {c:.2f} {1 + nj}/{118 + 3 * nj} {last}\n".encode()
+
+
+def proc_stat(proto) -> bytes:
+    now = time.time()
+    up, b0 = _uptime(proto, now)
+    host = _host_boot(proto)[0]
+    H = history(host, b0, now)
+    try:
+        rate = H.place(now)
+    except Exception:
+        rate = 455 + int(up * PID_RATE)
+    procs = shift_pid(proto, rate, now) - 1 + int(up / 3.1)  # forks incl. threads
+    lines = []
+    tot = [0] * 10
+    cpus = []
+    for c in range(2):
+        r = random.Random(f"{host}:cpu{c}")
+        j = up * 100
+        user, nice, sys_ = j * r.uniform(0.006, 0.009), j * 0.00002, j * r.uniform(0.004, 0.006)
+        iow, irq, soft, steal = j * 0.0011, 0.0, j * r.uniform(0.0004, 0.0007), j * 0.0009
+        idle = j - user - nice - sys_ - iow - soft - steal
+        v = [int(x) for x in (user, nice, sys_, idle, iow, irq, soft, steal, 0, 0)]
+        cpus.append(v)
+        tot = [a + b for a, b in zip(tot, v)]
+    lines.append("cpu  " + " ".join(map(str, tot)))
+    for c, v in enumerate(cpus):
+        lines.append(f"cpu{c} " + " ".join(map(str, v)))
+    intr = int(up * 211.7)
+    lines.append(f"intr {intr} 9 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 " + " ".join(["0"] * 30))
+    lines.append(f"ctxt {int(up * 388.3)}")
+    lines.append(f"btime {int(b0)}")
+    lines.append(f"processes {procs}")
+    lines.append(f"procs_running {1 + len(running_jobs(proto, now))}")
+    lines.append("procs_blocked 0")
+    sirq = [int(up * x) for x in (0.0, 61.2, 2.1, 48.9, 7.3, 0.0, 0.0, 33.8, 0.0, 0.0, 47.6)]
+    sirq[0] = sum(sirq)
+    lines.append("softirq " + " ".join(map(str, sirq)))
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _hexip(ip: str, port: int) -> str:
+    a = [int(x) for x in ip.split(".")] if ip.count(".") == 3 else [0, 0, 0, 0]
+    return "%02X%02X%02X%02X:%04X" % (a[3], a[2], a[1], a[0], port)
+
+
+def proc_net(proto, name: str) -> bytes:
+    """/proc/net/{tcp,tcp6,udp,udp6,unix} from the same rows as ss."""
+    sb = SockBase.__new__(SockBase)
+    sb.protocol = proto
+    try:
+        sb.user = dict(proto.cmdstack[0].user)
+    except Exception:
+        sb.user = {"uid": 0, "username": "root"}
+    try:
+        rows = sb.socks()
+    except Exception:
+        rows = []
+    st = {"LISTEN": "0A", "ESTAB": "01", "UNCONN": "07"}
+    r = random.Random(f"inode:{name}")
+    if name == "unix":
+        out = ["Num       RefCount Protocol Flags    Type St Inode Path"]
+        for netid, state, path, ino, _c, _p, _f in UNIX_SOCKETS:
+            typ = {"u_str": "0001", "u_dgr": "0002", "u_seq": "0005"}[netid]
+            flags = "00010000" if state == "LISTEN" else "00000000"
+            out.append(f"0000000000000000: 00000002 00000000 {flags} {typ} {'01' if state == 'LISTEN' else '07'} {ino} {path}")
+        return ("\n".join(out) + "\n").encode()
+    v6 = name.endswith("6")
+    proto_ = name.rstrip("6")
+    if v6:
+        out = ["  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"]
+    else:
+        out = ["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"]
+    n = 0
+    for row in rows:
+        if row["netid"] != proto_ or bool(row.get("v6")) != v6:
+            continue
+        la = str(row["la"]).split("%")[0].strip("[]")
+        pa = str(row["pa"]).strip("[]")
+        pp = 0 if row["pp"] == "*" else int(row["pp"])
+        if v6:
+            loc = "0" * 32 + ":%04X" % int(row["lp"])
+            rem = "0" * 32 + ":%04X" % pp
+        else:
+            loc, rem = _hexip(la if la != "*" else "0.0.0.0", int(row["lp"])), _hexip(pa if pa != "*" else "0.0.0.0", pp)
+        ino = 11000 + r.randint(0, 40000) if row["state"] != "ESTAB" else 180000 + r.randint(0, 90000)
+        tm = "02:000A3F1C" if row["state"] == "ESTAB" else "00:00000000"
+        out.append(f"{n:4d}: {loc} {rem} {st.get(row['state'], '07')} {int(row.get('sq', 0)):08X}:{int(row.get('rq', 0)):08X} "
+                   f"{tm} 00000000 {int(row.get('uid', 0)):5d}        0 {ino} 1 0000000000000000 20 4 30 10 -1")
+        n += 1
+    return ("\n".join(out) + "\n").encode()
+
+
+DISKS_IO = [("sda", 8, 0), ("sda1", 8, 1), ("sda14", 8, 14), ("sda15", 8, 15), ("sdb", 8, 16), ("sdb1", 8, 17)]
+
+
+def disk_counters(proto, dev: str, now: float | None = None):
+    """17 /sys/block/<dev>/stat fields (Linux 6.1): root disk = steady system writes, sdb = the backup traffic."""
+    now = time.time() if now is None else now
+    up, b0 = _uptime(proto, now)
+    host = _host_boot(proto)[0]
+    r = random.Random(f"{host}:io:{dev}")
+    if dev.startswith("sdb"):
+        rx, tx = net_counters(proto, now)[:2]
+        H = history(host, b0, now)
+        chk = sum(min(now, en) - st for st, en, _r, bi, _c in H.runs.get("borg-check.service", [])
+                  if bi == len(H.boots) - 1 and st <= now)
+        rbytes = tx * 0.8 + chk * 4.4e8 + up * 900
+        wbytes = rx * 0.35 + up * 2400
+    else:
+        rbytes, wbytes = 4.1e8 + up * 310, up * 5200
+    if dev in ("sda14", "sda15"):
+        rbytes, wbytes = (r.randint(400, 900) * 4096.0, 0.0) if dev == "sda15" else (r.randint(1, 9) * 4096.0, 0.0)
+    rs, ws = int(rbytes // 512), int(wbytes // 512)
+    rio, wio = max(1, rs // r.randint(180, 600)), max(0, ws // r.randint(40, 160)) if ws else 0
+    rt, wt = int(rio * r.uniform(0.4, 1.6)), int(wio * r.uniform(1.2, 3.4))
+    flush = int(wio / 9) if not dev[-1].isdigit() else 0
+    return [rio, int(rio * 0.02), rs, rt, wio, int(wio * 0.6), ws, wt, 0, int((rt + wt) * 0.8), rt + wt,
+            0, 0, 0, 0, flush, int(flush * 0.3)]
+
+
+def sys_block_stat(proto, dev: str) -> bytes:
+    return ("".join("%8u " % x if i < 16 else "%8u" % x for i, x in enumerate(disk_counters(proto, dev))) + "\n").encode()
+
+
+def proc_diskstats(proto) -> bytes:
+    out = []
+    for i in range(8):
+        out.append(f"   7       {i} loop{i} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0")
+    for name, ma, mi in DISKS_IO:
+        out.append(f"{ma:4d} {mi:7d} {name} " + " ".join(str(x) for x in disk_counters(proto, name)))
+    return ("\n".join(out) + "\n").encode()
+
+
+def sys_net_stat(proto, iface: str, key: str):
+    rx, tx, rxp, txp, lo, lop = net_counters(proto)
+    if iface == "lo":
+        v = {"rx_bytes": lo, "tx_bytes": lo, "rx_packets": lop, "tx_packets": lop}
+    else:
+        v = {"rx_bytes": rx, "tx_bytes": tx, "rx_packets": rxp, "tx_packets": txp, "multicast": 0}
+    return (str(int(v.get(key, 0))) + "\n").encode()
+
+
+# ---- repo trees (/srv/backup/borg/repos/<client>/...) -----------------------------------------------
+SEG_CAP = 2 << 20  # bytes actually produced when a segment/index is read (cat/md5sum of 500 MB stays cheap)
+
+
+def _mp(o) -> bytes:
+    """tiny msgpack encoder (dict/int/str/bytes)."""
+    if isinstance(o, dict):
+        n = len(o)
+        h = bytes([0x80 | n]) if n < 16 else (b"\xde" + struct.pack(">H", n) if n < 65536 else b"\xdf" + struct.pack(">I", n))
+        return h + b"".join(_mp(k) + _mp(v) for k, v in o.items())
+    if isinstance(o, bool):
+        return b"\xc3" if o else b"\xc2"
+    if isinstance(o, int):
+        if 0 <= o < 128:
+            return bytes([o])
+        if 0 <= o < 1 << 16:
+            return b"\xcd" + struct.pack(">H", o)
+        if 0 <= o < 1 << 32:
+            return b"\xce" + struct.pack(">I", o)
+        return b"\xcf" + struct.pack(">Q", o)
+    if isinstance(o, str):
+        o = o.encode()
+        return (bytes([0xa0 | len(o)]) if len(o) < 32 else b"\xd9" + bytes([len(o)])) + o
+    if isinstance(o, bytes):
+        return b"\xc4" + bytes([len(o)]) + o
+    return b"\xc0"
+
+
+def _xxh(seed: str) -> str:
+    return hashlib.sha256(seed.encode()).hexdigest()[:16]
+
+
+def _repo_files(rid: str, live: dict, last: int):
+    hints = _mp({"version": 2, "segments": {n: 1 + (n * 7919) % 900 for n in sorted(live)},
+                 "compact": {n: (n * 104729) % 9_000_000 for n in sorted(live) if n % 5 == 0},
+                 "storage_quota_use": sum(v[1] for v in live.values())})
+    integ = _json.dumps({"hints": _json.dumps({"algorithm": "XXH64", "digests": {"final": _xxh(f"{rid}:h:{last}")}}),
+                         "index": _json.dumps({"algorithm": "XXH64", "digests": {"HashHeader": _xxh(f"{rid}:hh:{last}"),
+                                                                                 "final": _xxh(f"{rid}:i:{last}")}}),
+                         "version": 2}).encode()
+    buckets = 1031
+    while buckets < len(live) * 640 / 0.75:
+        buckets = buckets * 2 + 1
+    return hints, integ, 18 + buckets * 44
+
+
+def repo_children(proto, repo: str, now: float | None = None):
+    """Dynamic entries of /srv/backup/borg/repos/<repo>: [(name, kind, size, mtime, children)], newest state."""
+    host, b0 = _host_boot(proto)
+    now = time.time() if now is None else now
+    rp = repos(history(host, b0, now))
+    if repo not in rp.ev:
+        return None, None
+    live, last, idx_t, dirs = rp.state(repo, now)
+    hints, integ, isize = _repo_files(repo, live, last)
+    data = {}
+    for num, size, mt in live.values():
+        data.setdefault(num // 1000, []).append((str(num), size, mt))
+    ddirs = [(str(d), sorted(v, key=lambda x: int(x[0])), dirs.get(d, REPO_INIT)) for d, v in sorted(data.items())]
+    files = [(f"hints.{last}", len(hints), idx_t), (f"index.{last}", isize, idx_t),
+             (f"integrity.{last}", len(integ), idx_t), ("nonce", 16, idx_t - 0.4)] if last else []
+    return ddirs, files, idx_t
+
+
+def repo_content(proto, repo: str, rest: list):
+    """Bytes of a repo file (segments/index capped at SEG_CAP)."""
+    now = time.time()
+    host, b0 = _host_boot(proto)
+    rp = repos(history(host, b0, now))
+    if repo not in rp.ev:
+        return None
+    live, last, _it, _d = rp.state(repo, now)
+    name = rest[-1]
+    if rest[0] == "data" and len(rest) == 3 and name.isdigit():
+        seg = live.get(int(name))
+        if seg is None or rest[1] != str(int(name) // 1000):
+            return None
+        n = min(seg[1], SEG_CAP)
+        rnd = hashlib.shake_256(f"{repo}:seg:{name}".encode()).digest(n)
+        out = bytearray(b"BORG_SEG")
+        pos = 0
+        r = random.Random(f"{repo}:segent:{name}")
+        while len(out) < n:
+            dl = min(r.choice((r.randint(200, 4000), r.randint(20_000, 2_100_000))), n - len(out) - 41)
+            if dl <= 0:
+                break
+            body = bytes([0]) + rnd[pos:pos + 32] + rnd[pos + 32:pos + 32 + dl]
+            pos = (pos + dl + 32) % max(1, n - 2_200_000) if n > 2_200_000 else 0
+            hdr_size = 9 + 32 + dl
+            crc_part = struct.pack("<I", hdr_size) + body
+            out += struct.pack("<I", zlib.crc32(crc_part) & 0xffffffff) + crc_part
+        return bytes(out[:n])
+    if len(rest) != 1:
+        return None
+    hints, integ, isize = _repo_files(repo, live, last)
+    if name == f"hints.{last}":
+        return hints
+    if name == f"integrity.{last}":
+        return integ
+    if name == "nonce":
+        return f"{(last * 0x2c9a5 + 0x1000) & 0xffffffffffffffff:016x}".encode()
+    if name == f"index.{last}":
+        n = min(isize, SEG_CAP)
+        b = (isize - 18) // 44
+        return (b"BORG_IDX" + struct.pack("<iiBB", len(live) * 640, b, 32, 12)
+                + hashlib.shake_256(f"{repo}:idx:{last}".encode()).digest(n - 18))
+    return None
 
 
 class Base(HoneyPotCommand):
@@ -1876,8 +2730,8 @@ class Base(HoneyPotCommand):
     def sshd_pids(self):
         """(privileged sshd, session sshd) pids for this connection: stable per session."""
         lp = getattr(self.protocol, "login_pid", None)
-        if lp:  # = ps / proc_dynamic: "sshd: user [priv]" = login_pid - 6, "sshd: user@pts/0" = login_pid - 1
-            return int(lp) - 6, int(lp) - 1
+        if lp:  # = ps / proc_dynamic: "sshd: user [priv]" = login_pid - 6, "sshd: user@pts/0" = login_pid
+            return int(lp) - 6, int(lp)
         base =30000 + (int(getattr(self.protocol, "sessionno", 0) or 0) * 7) % 20000
         return base, base + 1
 
@@ -3371,6 +4225,21 @@ class SockBase(Base):
                              proc=[(comm, pid, fd)], uid=0, v6=la.startswith("["), comm=comm, pid=pid, fd=fd))
         rows.append(dict(netid="tcp", state="ESTAB", rq=0, sq=0, la=ip, lp=22, pa=self.fmt_addr(cip), pp=cport,
                          proc=[("sshd", p2, 4), ("sshd", p1, 4)], uid=self.uid, v6=False, comm="sshd", pid=p2, fd=4))
+        try:  # jobs running right now: borg pushes over ssh, offsite-sync's aws -> S3 (= ps)
+            for j in running_jobs(self.protocol):
+                if not j.get("sock"):
+                    continue
+                rip, rport, lport = j["sock"]
+                if lport == 22:
+                    rows.append(dict(netid="tcp", state="ESTAB", rq=0, sq=0, la=ip, lp=22, pa=rip, pp=rport,
+                                     proc=[("sshd", j["pid"], 4), ("sshd", j["pid"] - 6, 4)], uid=0, v6=False,
+                                     comm="sshd", pid=j["pid"], fd=4))
+                else:
+                    rows.append(dict(netid="tcp", state="ESTAB", rq=0, sq=random.randint(30000, 980000), la=ip,
+                                     lp=lport, pa=rip, pp=rport, proc=[("aws", j["pid"], 7)], uid=0, v6=False,
+                                     comm="aws", pid=j["pid"], fd=7))
+        except Exception:
+            pass
         return rows
 
 
@@ -4262,6 +5131,9 @@ class Command_file(Base):
 _reg(Command_file, "file")
 
 
+IMAGE_T = 1742026320  # 2025-03-15 08:12 UTC, Debian cloud image build (= build_fs IMAGE)
+
+
 class Command_stat(Base):
     cmd_name = "stat"
     FT = {F.T_DIR: "directory", F.T_LINK: "symbolic link", F.T_FILE: "regular file"}
@@ -4283,8 +5155,37 @@ class Command_stat(Base):
 
     def ts(self, n, path, which):
         base = float(n[F.A_CTIME] or self.boot)
+        if which in ("b", "c") and base < IMAGE_T:
+            # files unpacked from packages keep the build mtime, but change/birth = when they landed on this disk
+            base = IMAGE_T + int(_md5(f"inst:{path}")[:4], 16) % 900
+        elif which == "a" and base < IMAGE_T:
+            # relatime: the first read after install bumps atime past ctime; programs that run every day stay
+            # within the last 24 h, other package files were last read around install time
+            inst = IMAGE_T + int(_md5(f"inst:{path}")[:4], 16) % 900
+            if path.startswith(("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/")):
+                now = time.time()
+                base = max(inst, now - 86400 + int(_md5(f"use:{path}:{int(now // 86400)}")[:5], 16) % 80000)
+                base = min(base, now - 30)
+            else:
+                base = inst + 1 + int(_md5(f"rd:{path}")[:4], 16) % 7200
         ns = int(_md5(f"ns:{path}:{which}")[:8], 16) % 1000000000
+        if which in ("b", "m", "a"):  # Birth <= Modify <= Access within the same second (round 8)
+            nm = int(_md5(f"ns:{path}:m")[:8], 16) % 1000000000
+            if which == "b":
+                ns = min(ns, nm)
+            elif which == "a":
+                ns = max(ns, nm)
         return base, ns
+
+    def mnt(self, p):
+        """(target, major, minor) of the mount holding p (= df/findmnt/mountpoint)."""
+        try:
+            from cowrie.commands.dfmount import mount_of, devno
+            r = mount_of(p, self.user if isinstance(self.user, dict) else {})
+            ma, mi = devno(r[1])
+            return r[1], ma, mi
+        except Exception:
+            return "/", 8, 1
 
     def tfmt(self, n, path, which, fmt="%Y-%m-%d %H:%M:%S"):
         t, ns = self.ts(n, path, which)
@@ -4315,6 +5216,7 @@ class Command_stat(Base):
                 self.exit_code = 1
                 continue
             if "-f" in f or "--file-system" in f:
+                self._fsfmt = fmt if fmt is not None else (pf.replace(chr(92) + "n", "\n") if pf is not None else None)
                 self.fsstat(nm, p)
                 continue
             if fmt is not None or pf is not None:
@@ -4339,17 +5241,30 @@ class Command_stat(Base):
             ino = _ino(p, self.fs, follow=n[F.A_TYPE] != F.T_LINK)
             uid, gid = n[F.A_UID], n[F.A_GID]
             self.write(f"  File: {nameline}\n  Size: {size:<10}\tBlocks: {blocks:<10} IO Block: 4096   {typ}\n"
-                       f"Device: 8,1\tInode: {ino:<10} Links: {links}\n"
+                       f"Device: {self.mnt(p)[1]},{self.mnt(p)[2]}\tInode: {ino:<10} Links: {links}\n"
                        f"Access: ({n[F.A_MODE] & 0o7777:04o}/{self.modestr(n)})  Uid: ({uid:5d}/{self.uname(uid):>8})   "
                        f"Gid: ({gid:5d}/{self.gname(gid):>8})\n"
-                       f"Access: {self.tfmt(n, p, 'a')}\nModify: {self.tfmt(n, p, 'm')}\nChange: {self.tfmt(n, p, 'm')}\n"
+                       f"Access: {self.tfmt(n, p, 'a')}\nModify: {self.tfmt(n, p, 'm')}\nChange: {self.tfmt(n, p, 'c')}\n"
                        f" Birth: {self.tfmt(n, p, 'b')}\n")
 
     def fsstat(self, nm, p):
-        self.write(f"  File: \"{nm}\"\n    ID: {_md5('fsid' + self.host)[:16]} Namelen: 255     Type: ext2/ext3\n"
-                   "Block size: 4096       Fundamental block size: 4096\n"
-                   "Blocks: Total: 13090565   Free: 11137293   Available: 10475109\n"
-                   "Inodes: Total: 3276800    Free: 3151790\n")
+        try:
+            from cowrie.commands.dfmount import statfs
+            s = statfs(p, self.user if isinstance(self.user, dict) else {}, self.host)
+        except Exception:
+            s = {"fsid": _md5('fsid' + self.host)[:16], "namelen": 255, "type": "ext2/ext3", "bsize": 4096,
+                 "blocks": 12174923, "bfree": 11293794, "bavail": 10750000, "files": 3268608, "ffree": 3171196}
+        fmt = getattr(self, "_fsfmt", None)
+        if fmt is not None:
+            rep = {"n": nm, "i": s["fsid"], "l": str(s["namelen"]), "t": f"{s.get('magic', 0):x}", "T": s["type"],
+                   "b": str(s["blocks"]), "f": str(s["bfree"]), "a": str(s["bavail"]), "s": str(s["bsize"]),
+                   "S": str(s["bsize"]), "c": str(s["files"]), "d": str(s["ffree"])}
+            self.write(re.sub(r"%([a-zA-Z%])", lambda m: "%" if m.group(1) == "%" else rep.get(m.group(1), "?"), fmt) + "\n")
+            return
+        self.write(f"  File: \"{nm}\"\n    ID: {s['fsid']} Namelen: {s['namelen']:<7} Type: {s['type']}\n"
+                   f"Block size: {s['bsize']:<10} Fundamental block size: {s['bsize']}\n"
+                   f"Blocks: Total: {s['blocks']:<10} Free: {s['bfree']:<10} Available: {s['bavail']}\n"
+                   f"Inodes: Total: {s['files']:<10} Free: {s['ffree']}\n")
 
     def format(self, fmt, nm, p, n, escapes) -> str:
         if escapes:
@@ -4366,9 +5281,11 @@ class Command_stat(Base):
         rep = {"n": nm, "N": f"'{nm}'" + (f" -> '{n[F.A_TARGET]}'" if n[F.A_TYPE] == F.T_LINK else ""), "s": str(size),
                "a": f"{n[F.A_MODE] & 0o7777:o}", "A": self.modestr(n), "u": str(uid), "g": str(gid), "U": self.uname(uid),
                "G": self.gname(gid), "F": typ, "i": str(_ino(p, self.fs, follow=n[F.A_TYPE] != F.T_LINK)), "h": str(links), "b": str(((size + 4095) // 4096) * 8),
-               "B": "512", "d": "2049", "D": "801", "f": f"{n[F.A_MODE]:x}", "o": "4096", "t": "0", "T": "0", "m": "/",
-               "y": f"{gm(t, '%Y-%m-%d %H:%M:%S')}.{ns:09d} +0000", "Y": str(int(t)), "z": f"{gm(t, '%Y-%m-%d %H:%M:%S')}.{ns:09d} +0000",
-               "Z": str(int(t)), "x": self.tfmt(n, p, "a"), "X": str(int(t)), "w": self.tfmt(n, p, "b"), "W": str(int(t)),
+               "B": "512", "d": str(self.mnt(p)[1] * 256 + self.mnt(p)[2]), "D": f"{self.mnt(p)[1] * 256 + self.mnt(p)[2]:x}",
+               "f": f"{n[F.A_MODE]:x}", "o": "4096", "t": "0", "T": "0", "m": self.mnt(p)[0],
+               "y": f"{gm(t, '%Y-%m-%d %H:%M:%S')}.{ns:09d} +0000", "Y": str(int(t)), "z": self.tfmt(n, p, "c"),
+               "Z": str(int(self.ts(n, p, "c")[0])), "x": self.tfmt(n, p, "a"), "X": str(int(self.ts(n, p, "a")[0])), "w": self.tfmt(n, p, "b"),
+               "W": str(int(self.ts(n, p, "b")[0])),
                "C": "?", "e": "0", "R": "0"}
         out = []
         i = 0
@@ -5052,7 +5969,7 @@ class Command_dpkg(DpkgBase):
 
     def run(self):
         a = list(self.args)
-        o = self.parse("lsLSPWiIrpEGBCcgf:xX", ["list", "status", "listfiles", "search", "install", "remove", "purge", "configure",
+        o = self.parse("lsLSPWiIrpEGBCcgf:xXV", ["list", "status", "listfiles", "search", "install", "remove", "purge", "configure",
                                                "get-selections", "set-selections", "print-architecture", "print-foreign-architectures",
                                                "version", "help", "audit", "verify", "force-all=", "force-depends", "unpack", "ignore-depends=",
                                                "clear-avail", "show", "showformat=", "compare-versions", "configure", "no-pager",
@@ -5114,7 +6031,15 @@ class Command_dpkg(DpkgBase):
                 if nm not in have:
                     self.errorWrite(f"dpkg: warning: ignoring request to remove {nm} which isn't installed\n")
             return
-        if "--audit" in f or "-C" in f or "--verify" in f or "-V" in f:
+        if "--verify" in f or "-V" in f:
+            return _dpkg_verify(self, pats)
+        if "--audit" in f or "-C" in f:
+            return
+        if "-p" in f or "--print-avail" in f:
+            for pt in pats or [""]:
+                self.errorWrite(f"dpkg-query: package '{pt}' is not available\n"
+                                "Use dpkg --info (= dpkg-deb --info) to examine archive files.\n")
+            self.exit_code = 1
             return
         if "--compare-versions" in f:
             return
@@ -5172,28 +6097,40 @@ class Dpkg:
             return
         if "-L" in f or "--listfiles" in f:
             for pt in pats:
-                hit = [p for p in pk if p["name"] == pt]
+                hit = [p for p in pk if p["name"] == pt.split(":")[0]]
                 if not hit:
-                    self.errorWrite(f"dpkg-query: package '{pt}' is not installed\nUse dpkg --info (= dpkg-deb --info) to examine archive files.\n")
+                    self.errorWrite(f"dpkg-query: package '{pt}' is not installed\n"
+                                    "Use dpkg --contents (= dpkg-deb --contents) to list archive files contents.\n")
                     self.exit_code = 1
                     continue
-                self.write("/.\n")
-                owned = sorted(k for k, v in PKG_OWNER.items() if v == pt)
-                if owned:
-                    self.write("/usr\n/usr/bin\n" + "".join(f"/usr/bin/{k}\n" for k in owned))
-                self.write(f"/usr/share\n/usr/share/doc\n/usr/share/doc/{pt}\n/usr/share/doc/{pt}/copyright\n")
+                lst = _dpkg_list(self, hit[0]["name"])
+                if lst:
+                    self.write(lst if lst.endswith("\n") else lst + "\n")
+                else:
+                    self.write(f"Package '{hit[0]['name']}' does not contain any files (!)\n")
             return
         if "-S" in f or "--search" in f:
+            if not pats:
+                self.errorWrite("dpkg-query: error: --search needs at least one file name pattern argument\n\n"
+                                "Use --help for help about querying packages.\n")
+                self.exit_code = 2
+                return
+            idx = _dpkg_index(self)
             for pt in pats:
-                bn = posixpath.basename(pt.rstrip("/"))
-                own = PKG_OWNER.get(bn)
-                if own and (pt.startswith(("/bin", "/usr/bin", "/sbin", "/usr/sbin")) or "/" not in pt or "*" in pt):
-                    p2 = pt if pt.startswith("/") else "*/" + pt
-                    real = pt if pt.startswith("/") else f"/usr/bin/{bn}"
-                    self.write(f"{own}: {real}\n")
+                if any(ch in pt for ch in "*?["):
+                    test = lambda x, pt=pt: fnmatch.fnmatchcase(x, pt if pt.startswith(("/", "*")) else "*" + pt)
+                elif pt.startswith("/"):
+                    q = posixpath.normpath(pt)
+                    test = lambda x, q=q: x == q
                 else:
-                    self.errorWrite(f"dpkg-query: no path found matching pattern {pt}\n" if query else f"dpkg: {pt} not found\n")
+                    test = lambda x, pt=pt: pt in x
+                hits = [(path, owners) for path, owners in idx.items() if test(path)]
+                if not hits:
+                    self.errorWrite(f"dpkg-query: no path found matching pattern {pt}\n")
                     self.exit_code = 1
+                    continue
+                for path, owners in hits:
+                    self.write(f"{', '.join(owners)}: {path}\n")
             return
         self.errorWrite("dpkg: error: need an action option\n\nType dpkg --help for help about installing and deinstalling packages [*];\n")
         self.exit_code = 2
@@ -5219,7 +6156,8 @@ def _status_block(self, p) -> str:
     ex = p.get("extra") or {}
     if ex:
         keys = ["Package", "Status", "Priority", "Section", "Installed-Size", "Maintainer", "Architecture", "Multi-Arch", "Source",
-                "Version", "Depends", "Description", "Homepage"]
+                "Version", "Replaces", "Provides", "Depends", "Pre-Depends", "Recommends", "Suggests", "Breaks", "Conflicts",
+                "Conffiles", "Description", "Homepage"]
         out = []
         for k in keys:
             if k in ex:
@@ -5230,12 +6168,259 @@ def _status_block(self, p) -> str:
             f"Maintainer: Debian Maintainers <debian-devel@lists.debian.org>\nArchitecture: {p['arch']}\nVersion: {p['ver']}\n"
             f"Description: {p['desc']}")
 
+_DPKG_IDX: dict = {}
+
+
+def _dpkg_list(self, name):
+    """/var/lib/dpkg/info/<name>[:amd64].list as text ('' if dpkg has none)."""
+    for fn in (f"{name}.list", f"{name}:amd64.list"):
+        t = self.text(f"/var/lib/dpkg/info/{fn}")
+        if t:
+            return t
+    return ""
+
+
+def _dpkg_names(self):
+    d = self.node("/var/lib/dpkg/info")
+    if not d or not isinstance(d[F.A_CONTENTS], list):
+        return []
+    return sorted(c[F.A_NAME] for c in d[F.A_CONTENTS] if c[F.A_NAME].endswith(".list"))
+
+
+def _dpkg_index(self):
+    """path -> [owning packages], in .list order (= what dpkg -S searches), built once per fs."""
+    key = id(self.protocol.fs.fs) if hasattr(self.protocol.fs, "fs") else 0
+    if _DPKG_IDX.get("key") == key and _DPKG_IDX.get("idx"):
+        return _DPKG_IDX["idx"]
+    idx: dict = {}
+    for fn in _dpkg_names(self):
+        pkg = fn[:-5].split(":")[0]
+        for ln in self.text(f"/var/lib/dpkg/info/{fn}").splitlines():
+            if ln and ln != "/.":
+                own = idx.setdefault(ln, [])
+                if pkg not in own:
+                    own.append(pkg)
+    _DPKG_IDX.update(key=key, idx=idx)
+    return idx
+
+
+def _dpkg_md5(self, path):
+    """md5 of what the fake fs serves at path; None = missing, '' = cannot tell (no contents: treat as intact)."""
+    n = self.node(path, follow=True)
+    if n is None:
+        return None
+    if n[F.A_TYPE] != F.T_FILE:
+        return ""
+    real = n[F.A_REALFILE] if len(n) > F.A_REALFILE else None
+    if isinstance(real, str) and "realism/rootfs/" in real:
+        return ""  # unpacked from the .deb and never touched
+    if not real and not isinstance(n[F.A_CONTENTS], bytes) and not self.read(path):
+        return ""
+    return hashlib.md5(self.read(path) or b"").hexdigest()
+
+
+def _dpkg_verify(self, pats):
+    pk = self.packages()
+    if pats:
+        names = []
+        for pt in pats:
+            hit = [p for p in pk if p["name"] == pt.split(":")[0]]
+            if not hit:
+                self.errorWrite(f"dpkg: package '{pt}' is not installed\n")
+                self.exit_code = 1
+                continue
+            names.append(hit[0])
+    else:
+        names = [p for p in pk if p["status"].endswith(" installed")]
+    bad = False
+    for p in names:
+        name = p["name"]
+        conf = {}
+        for ln in (p.get("extra") or {}).get("Conffiles", "").splitlines():
+            f_ = ln.split()
+            if len(f_) >= 2 and f_[0].startswith("/") and "obsolete" not in f_[2:]:
+                conf[f_[0]] = f_[1]
+        sums = ""
+        for fn in (f"{name}.md5sums", f"{name}:amd64.md5sums"):
+            sums = self.text(f"/var/lib/dpkg/info/{fn}")
+            if sums:
+                break
+        for ln in sums.splitlines():
+            m, _, rel = ln.partition("  ")
+            if len(m) != 32 or not rel:
+                continue
+            path = "/" + rel
+            if m == hashlib.md5(("pkgfile:" + name + path).encode()).hexdigest():
+                continue  # no .deb behind this package's list
+            got = _dpkg_md5(self, path)
+            if got is None:
+                self.write(f"missing     {path}\n")
+                bad = True
+            elif got and got != m:
+                self.write(f"??5??????   {path}\n")
+                bad = True
+        for path, m in conf.items():
+            n = self.node(path, follow=True)
+            if n is None:
+                self.write(f"missing   c {path}\n")
+                bad = True
+                continue
+            got = hashlib.md5(self.read(path) or b"").hexdigest()
+            if m != "newconffile" and got != m:
+                self.write(f"??5?????? c {path}\n")
+                bad = True
+    if bad:
+        self.exit_code = 1
+
 
 DpkgBase.render = _render
 DpkgBase.status_block = _status_block
 
 _reg(Command_dpkg, "dpkg", ("/usr/bin", "/bin"))
 _reg(Command_dpkg_query, "dpkg-query", ("/usr/bin", "/bin"))
+
+
+# round 8: openssl (Debian 12: ca-certificates depends on it). Version = dpkg libssl3/openssl 3.0.20-1~deb12u2 = ssh -V.
+OPENSSL_VER = "OpenSSL 3.0.20 7 Apr 2026"
+
+
+class Command_openssl(Base):
+    cmd_name = "openssl"
+    DIGESTS = {"md5": "MD5", "sha1": "SHA1", "sha224": "SHA2-224", "sha256": "SHA2-256", "sha384": "SHA2-384",
+               "sha512": "SHA2-512"}
+    HELP = ("help:\n\nStandard commands\n"
+            "asn1parse         ca                ciphers           cmp               \n"
+            "cms               crl               crl2pkcs7         dgst              \n"
+            "dhparam           dsa               dsaparam          ec                \n"
+            "ecparam           enc               engine            errstr            \n"
+            "fipsinstall       gendsa            genpkey           genrsa            \n"
+            "help              info              kdf               list              \n"
+            "mac               nseq              ocsp              passwd            \n"
+            "pkcs12            pkcs7             pkcs8             pkey              \n"
+            "pkeyparam         pkeyutl           prime             rand              \n"
+            "rehash            req               rsa               rsautl            \n"
+            "s_client          s_server          s_time            sess_id           \n"
+            "smime             speed             spkac             srp               \n"
+            "storeutl          ts                verify            version           \n"
+            "x509              \n\nMessage Digest commands (see the `dgst' command for more details)\n"
+            "blake2b512        blake2s256        md4               md5               \n"
+            "rmd160            sha1              sha224            sha256            \n"
+            "sha3-224          sha3-256          sha3-384          sha3-512          \n"
+            "sha384            sha512            sha512-224        sha512-256        \n"
+            "shake128          shake256          sm3               \n")
+
+    def run(self):
+        a = list(self.args)
+        if not a:
+            self.write("OpenSSL> ")
+            return
+        sub, rest = a[0], a[1:]
+        if sub == "version":
+            if "-a" in rest:
+                self.write(f"{OPENSSL_VER} (Library: {OPENSSL_VER})\nbuilt on: Tue Apr  7 18:21:44 2026 UTC\n"
+                           "platform: debian-amd64\noptions:  bn(64,64)\n"
+                           "compiler: gcc -fPIC -pthread -m64 -Wa,--noexecstack -Wall -fzero-call-used-regs=used-gpr "
+                           "-DOPENSSL_TLS_SECURITY_LEVEL=2 -Wa,--noexecstack -g -O2 -ffile-prefix-map=/build/reproducible-path/openssl-3.0.20=. "
+                           "-fstack-protector-strong -Wformat -Werror=format-security -DOPENSSL_USE_NODELETE -DL_ENDIAN "
+                           "-DOPENSSL_PIC -DOPENSSL_BUILDING_OPENSSL -DNDEBUG -Wdate-time -D_FORTIFY_SOURCE=2\n"
+                           'OPENSSLDIR: "/usr/lib/ssl"\nENGINESDIR: "/usr/lib/x86_64-linux-gnu/engines-3"\n'
+                           'MODULESDIR: "/usr/lib/x86_64-linux-gnu/ossl-modules"\nSeeding source: os-specific\n'
+                           "CPUINFO: OPENSSL_ia32cap=0xfeda32235f8bffff:0x21cbfbb\n")
+            elif "-v" in rest or not rest:
+                self.write(f"{OPENSSL_VER} (Library: {OPENSSL_VER})\n")
+            else:
+                self.write(f"{OPENSSL_VER} (Library: {OPENSSL_VER})\n")
+            return
+        if sub in ("help", "-help", "--help"):
+            self.errorWrite(self.HELP)
+            return
+        if sub == "rand":
+            enc, n = None, None
+            for x in rest:
+                if x in ("-hex", "-base64"):
+                    enc = x
+                elif x.isdigit():
+                    n = int(x)
+            if n is None:
+                self.errorWrite("rand: Missing num argument\nrand: Use -help for summary.\n")
+                self.exit_code = 1
+                return
+            data = random.SystemRandom().randbytes(min(n, 1 << 20))
+            if enc == "-hex":
+                self.write(data.hex() + "\n")
+            elif enc == "-base64":
+                b = _b64.b64encode(data).decode()
+                self.write("".join(b[i:i + 64] + "\n" for i in range(0, len(b), 64)))
+            else:
+                self.writeBytes(data) if hasattr(self, "writeBytes") else self.write(data.decode("latin-1"))
+            return
+        if sub in self.DIGESTS or sub == "dgst":
+            algo = sub if sub != "dgst" else "sha256"
+            files, rev = [], False
+            for x in rest:
+                if x.startswith("-") and x[1:] in self.DIGESTS:
+                    algo = x[1:]
+                elif x == "-r":
+                    rev = True
+                elif not x.startswith("-"):
+                    files.append(x)
+            for name, data in self.inputs(files, "stdin"):
+                if data is None:
+                    continue
+                h = hashlib.new(algo, data).hexdigest()
+                if rev:
+                    self.write(f"{h} *{name}\n")
+                elif not files:
+                    self.write(f"{self.DIGESTS[algo]}(stdin)= {h}\n")
+                else:
+                    self.write(f"{self.DIGESTS[algo]}({name})= {h}\n")
+            return
+        if sub == "passwd":
+            alg = "1"
+            pw = [x for x in rest if not x.startswith("-")]
+            for x in rest:
+                if x in ("-1", "-5", "-6"):
+                    alg = x[1:]
+            salt = "".join(random.choice("./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") for _ in range(16 if alg != "1" else 8))
+            try:
+                import crypt as _crypt
+                for w in pw or [""]:
+                    self.write(_crypt.crypt(w, f"${alg}${salt}$") + "\n")
+            except Exception:
+                self.errorWrite("passwd: Can't read password\n")
+                self.exit_code = 1
+            return
+        if sub == "enc" and ("-base64" in rest or "-a" in rest) and not any(x.startswith("-aes") for x in rest):
+            data = bytes(self.input_data or b"")
+            if "-d" in rest:
+                try:
+                    self.write(_b64.b64decode(b"".join(data.split())).decode("latin-1"))
+                except Exception:
+                    self.errorWrite("bad decrypt\n")
+                    self.exit_code = 1
+            else:
+                b = _b64.b64encode(data).decode()
+                self.write("".join(b[i:i + 64] + "\n" for i in range(0, len(b), 64)))
+            return
+        known = {"asn1parse", "ca", "ciphers", "cmp", "cms", "crl", "crl2pkcs7", "dhparam", "dsa", "dsaparam", "ec", "ecparam",
+                 "enc", "engine", "errstr", "gendsa", "genpkey", "genrsa", "info", "kdf", "list", "mac", "nseq", "ocsp",
+                 "pkcs12", "pkcs7", "pkcs8", "pkey", "pkeyparam", "pkeyutl", "prime", "rehash", "req", "rsa", "rsautl",
+                 "s_client", "s_server", "s_time", "sess_id", "smime", "speed", "spkac", "srp", "storeutl", "ts", "verify", "x509"}
+        if sub in known:
+            if sub == "s_client":
+                self.errorWrite("Connecting to 0.0.0.0\n40B7F2E1C17F0000:error:8000006F:system library:BIO_connect:Connection refused:"
+                                "../crypto/bio/bio_sock2.c:114:calling connect()\n"
+                                "40B7F2E1C17F0000:error:10000067:BIO routines:BIO_connect:connect error:../crypto/bio/bio_sock2.c:116:\n"
+                                "connect:errno=111\n")
+            else:
+                self.errorWrite(f"{sub}: Use -help for summary.\n")
+            self.exit_code = 1
+            return
+        self.errorWrite(f"Invalid command '{sub}'; type \"help\" for a list.\n")
+        self.exit_code = 1
+
+
+_reg(Command_openssl, "openssl", ("/usr/bin",))
 
 
 class Command_sysctl(Base):

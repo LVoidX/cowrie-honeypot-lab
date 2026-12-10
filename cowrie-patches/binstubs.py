@@ -2664,9 +2664,8 @@ MODULES = [
     ("nls_cp437", 20480, 1, "", "fs/nls", ""),
     ("vfat", 24576, 1, "", "fs/fat", "VFAT filesystem support"),
     ("fat", 94208, 1, "vfat", "fs/fat", ""),
-    ("kvm_amd", 188416, 0, "", "arch/x86/kvm", ""),
-    ("ccp", 118784, 1, "kvm_amd", "drivers/crypto/ccp", "AMD Secure Processor driver"),
-    ("kvm", 1146880, 1, "kvm_amd", "arch/x86/kvm", ""),
+    ("kvm_intel", 380928, 0, "", "arch/x86/kvm", ""),
+    ("kvm", 1146880, 1, "kvm_intel", "arch/x86/kvm", ""),
     ("irqbypass", 16384, 1, "kvm", "virt/lib", "IRQ bypass manager utility module"),
     ("ghash_clmulni_intel", 16384, 0, "", "arch/x86/crypto", "GHASH hash function, accelerated by PCLMULQDQ-NI"),
     ("sha512_ssse3", 49152, 0, "", "arch/x86/crypto", "SHA512 Secure Hash Algorithm, Supplemental SSE3 accelerated"),
@@ -5146,7 +5145,7 @@ except Exception:
 
 
 # =============================================================================================== remote copy / ssh tools
-SSH_BANNER = "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3"
+SSH_BANNER = "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u10"
 LOCAL_NAMES = ("localhost", "127.0.0.1", "::1", "0.0.0.0", "ip6-localhost")
 
 
@@ -5357,7 +5356,7 @@ class Command_sftp(PassPrompt, B):
     def run(self):
         a = list(self.args)
         if "-V" in a:
-            self.errorWrite("OpenSSH_9.2p1 Debian-2+deb12u3, OpenSSL 3.0.15 3 Sep 2024\n")
+            self.errorWrite("OpenSSH_9.2p1 Debian-2+deb12u10, OpenSSL 3.0.20 7 Apr 2026\n")
             return
         ops = []
         i = 0
@@ -8184,7 +8183,88 @@ class Command_misc(B):
                             f"Usage: {self.cmd_name} [OPTION]... [-e] PATTERN [FILE]...\nTry '{self.cmd_name} --help' for more information.\n")
             self.exit_code = 2
             return
-        return self.run_argv(["grep"] + extra + a)
+        return self.zgrep_exec(extra, list(a))
+
+    def zgrep_exec(self, extra, a):
+        """round 8: zgrep reads the files decompressed (gzip -cdfq), so grep sees text, not gzip bytes."""
+        import gzip as _gzm
+        with_arg = set("efmABCdD")
+        files, opts, have_pat, i = [], [], False, 0
+        while i < len(a):
+            x = a[i]
+            if x == "--":
+                opts.append(x)
+                rest = a[i + 1:]
+                if not have_pat and rest:
+                    opts.append(rest.pop(0))
+                    have_pat = True
+                files += rest
+                break
+            if x.startswith("--"):
+                opts.append(x)
+                if x in ("--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context"):
+                    if i + 1 < len(a):
+                        opts.append(a[i + 1])
+                    i += 1
+                if x.startswith(("--regexp", "--file")):
+                    have_pat = True
+            elif x.startswith("-") and len(x) > 1:
+                opts.append(x)
+                for j, ch in enumerate(x[1:]):
+                    if ch in with_arg:
+                        if ch in "ef":
+                            have_pat = True
+                        if j == len(x) - 2 and i + 1 < len(a):
+                            opts.append(a[i + 1])
+                            i += 1
+                        break
+            elif not have_pat:
+                opts.append(x)
+                have_pat = True
+            else:
+                files.append(x)
+            i += 1
+        if not files:
+            data = bytes(self.input_data or b"")
+            labels = []
+        else:
+            chunks, labels = [], []
+            for nm in files:
+                if nm == "-":
+                    raw = bytes(self.input_data or b"")
+                else:
+                    p = self.fs.resolve_path(nm, self.cwd)
+                    try:
+                        if self.fs.isdir(p):
+                            self.errorWrite(f"gzip: {nm} is a directory -- ignored\n")
+                            continue
+                        raw = self.fs.file_contents(p)
+                    except Exception:
+                        self.errorWrite(f"gzip: {nm}: No such file or directory\n")
+                        self.exit_code = 2
+                        continue
+                if raw[:2] == b"\x1f\x8b":
+                    try:
+                        raw = _gzm.decompress(raw)
+                    except Exception:
+                        self.errorWrite(f"gzip: {nm}: unexpected end of file\n")
+                        continue
+                chunks.append(raw)
+                labels.append(nm)
+            data = b"".join(chunks)
+            if not chunks:
+                self.exit(2)
+                return True
+        try:
+            self.pp.input_data = data
+        except Exception:
+            pass
+        lab = []
+        if len(labels) == 1:
+            lab = [f"--label={labels[0]}"]
+        elif len(labels) > 1:
+            lab = ["-h"]
+        return self.run_argv(["grep"] + extra + lab + opts)
 
     c_zegrep = c_zfgrep = c_zgrep
 
@@ -8242,7 +8322,7 @@ class Command_misc(B):
     # --- daemons / admin
     def c_sshd(self, a):
         if "-V" in a:
-            self.errorWrite("OpenSSH_9.2p1 Debian-2+deb12u3, OpenSSL 3.0.15 3 Sep 2024\n")
+            self.errorWrite("OpenSSH_9.2p1 Debian-2+deb12u10, OpenSSL 3.0.20 7 Apr 2026\n")
             return
         argv0 = getattr(self.pp, "argv0", "") or ""
         if not argv0.startswith("/"):

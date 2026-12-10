@@ -13,6 +13,7 @@ Now, per session:
 Writes src/cowrie/shell/procdyn.py and hooks HoneyPotFilesystem.getfile/file_contents + protocol.connectionMade.
 Run on the honeypot as user cowrie, from /home/cowrie/cowrie:  cowrie-env/bin/python patches/proc_dynamic.py  (idempotent)"""
 import pathlib
+import re
 import sys
 
 MARK = "# lab realism patch: proc dynamic"
@@ -78,6 +79,14 @@ def attach(protocol: Any) -> None:
     try:
         from cowrie.commands import sysextra as _sx
         _sx.init_login_pid(protocol)  # sshd/shell pids where the box's pid counter is at login time
+        sid = str(_sx.session_number(protocol))  # $XDG_SESSION_ID = loginctl = journal "New session N"
+        env = getattr(protocol, "environ", None)
+        if isinstance(env, dict):
+            env["XDG_SESSION_ID"] = sid
+        for s in list(getattr(protocol, "cmdstack", None) or []):
+            e2 = getattr(s, "environ", None)
+            if isinstance(e2, dict):
+                e2["XDG_SESSION_ID"] = sid
     except Exception:
         pass
     pd = getattr(fs, "procdyn", None)
@@ -139,7 +148,7 @@ def btmp_bytes(p, now):
     return b"".join(recs), (fails[-1][0] if fails else since)
 
 
-VAR_LOG = ("rsyncd.log", "wtmp", "btmp", "lastlog")
+VAR_LOG = ("rsyncd.log", "wtmp", "btmp", "btmp.1", "lastlog")
 
 
 def var_log(p, name, now):
@@ -152,6 +161,10 @@ def var_log(p, name, now):
         return b"".join(r[1] for r in recs), 384 * len(recs), recs[-1][0] if recs else now
     if name == "btmp":
         data, mt = btmp_bytes(p, now)
+        return data, len(data), mt
+    if name == "btmp.1":  # last month's, rotated by logrotate (monthly, rotate 1)
+        since = _sx().btmp_records(p, now)[1]
+        data, mt = btmp_bytes(p, since - 0.5)
         return data, len(data), mt
     if name == "lastlog":
         return None, None, float(getattr(p, "logintime", now) or now)
@@ -300,6 +313,7 @@ class ProcDyn:
                     argv=argv, environ=dict(getattr(s, "environ", {}) or {}), exe=self._exe(argv[0] if argv else comm),
                     wchan="pipe_read", sid=shell0.pid, tty=pty, fds=fds,
                     **({"vsz": 11088, "rss": 4352} if comm == "ps" else {}))
+        _x_jobs(self, p, out, add)
         for pr in out.values():
             if pr.ppid not in out and pr.ppid != listener and pr.ppid > 1:
                 pr.ppid = shell0.pid  # child of a pipeline-stage helper shell: bash forks it itself
@@ -324,11 +338,11 @@ class ProcDyn:
         files = [_node(n, T_FILE, uid, gid, m, t) for n, m in FILES]
         files += [_link("cwd", pr.cwd or "/", t, uid=uid, gid=gid), _link("exe", pr.exe, t, uid=uid, gid=gid),
                   _link("root", "/", t, uid=uid, gid=gid),
-                  _node("fd", T_DIR, uid, gid, 0o40500, t,
-                        [_node(str(n), T_LINK, uid, gid, 0o120700, t, [], tgt, 64) for n, tgt in pr.fds]),
+                  _node("fd", T_DIR, uid, gid, 0o40500, _time.time(),
+                        [_node(str(n), T_LINK, uid, gid, 0o120700, _time.time(), [], tgt, 64) for n, tgt in pr.fds]),
                   _node("ns", T_DIR, uid, gid, 0o40511, t,
                         [_link(n, f"{n.split('_')[0]}:[{ino}]", t, uid=uid, gid=gid) for n, ino in NS]),
-                  _node("net", T_DIR, uid, gid, 0o40555, t, [_node("dev", T_FILE, 0, 0, 0o100444, t)])]
+                  _node("net", T_DIR, uid, gid, 0o40555, t, [_node(n_, T_FILE, 0, 0, 0o100444, t) for n_ in NETFILES])]
         task = _node("task", T_DIR, uid, gid, 0o40555, t, [_node(str(pr.pid), T_DIR, uid, gid, 0o40555, t, files)])
         return _node(str(pr.pid), T_DIR, uid, gid, 0o40555, t, files + [task])
 
@@ -342,12 +356,14 @@ class ProcDyn:
     # ---------------------------------------------------------------- getfile hook
     def getfile(self, path: str, follow: bool):
         pieces = [x for x in path.split("/") if x]
-        if not pieces or pieces[0] not in ("proc", "dev", "etc", "var"):
+        if not pieces or pieces[0] not in ("proc", "dev", "etc", "var", "srv"):
             return MISS
         p = self.proto()
         if p is None:
             return MISS
         try:
+            if pieces[0] == "srv":
+                return _x_srv(self, p, pieces, follow)
             if pieces[0] == "var":
                 self._var(p, pieces)
                 return MISS
@@ -361,6 +377,9 @@ class ProcDyn:
 
     def _var(self, p, pieces):
         """/var/log files that grow with the box's history: size + mtime updated in place on the tree's nodes."""
+        if pieces[1:3] == ["log", "borg"]:
+            _x_borglog(self, p, pieces)
+            return
         if pieces[1:2] != ["log"] or len(pieces) > 3:
             return
         import time as _time
@@ -444,6 +463,8 @@ class ProcDyn:
             extra = [_link("self", str(reader), b), _link("thread-self", f"{reader}/task/{reader}", b)]
             extra += [_link(n, t, b, size=s) for n, (t, s) in self.TOP_LINKS.items()]
             extra += [self._piddir(pr) for pr in procs.values()]
+            have = {x[A_NAME] for x in base[A_CONTENTS]}
+            extra += [_x_topnode(self, p, n) for n in TOPFILES if n not in have]
             return self._with(base, extra)
         name = pieces[1]
         if name in ("self", "thread-self") or name in self.TOP_LINKS:
@@ -461,8 +482,18 @@ class ProcDyn:
             if base is None:
                 return MISS
             have = {x[A_NAME] for x in base[A_CONTENTS]}
-            node = self._with(base, [x for x in self._kernel_extra(p) if x[A_NAME] not in have])
+            extra = []
+            for x in self._kernel_extra(p):
+                if x[A_NAME] not in have:
+                    extra.append(x)
+                elif x[A_NAME] == "random":  # static random/ (entropy_avail..) + boot_id, uuid
+                    old = [y for y in base[A_CONTENTS] if y[A_NAME] == "random"][0]
+                    hv = {y[A_NAME] for y in old[A_CONTENTS]}
+                    extra.append(self._with(old, [y for y in x[A_CONTENTS] if y[A_NAME] not in hv]))
+            node = self._with(base, extra)
             return self._walk(node, pieces[3:], follow) if len(pieces) > 3 else node
+        if name in TOPFILES and len(pieces) == 2:
+            return _x_topnode(self, p, name)
         if name.isdigit():
             procs = self.procs(p)
             pr = procs.get(int(name))
@@ -475,12 +506,15 @@ class ProcDyn:
     # ---------------------------------------------------------------- file_contents hook
     def contents(self, path: str):
         pieces = [x for x in path.split("/") if x]
-        if len(pieces) < 2 or pieces[0] not in ("proc", "etc", "var"):
+        if len(pieces) < 2 or pieces[0] not in ("proc", "etc", "var", "sys", "srv"):
             return None
         p = self.proto()
         if p is None:
             return None
         try:
+            _c = _x_contents(self, p, pieces)
+            if _c is not None or pieces[0] in ("sys", "srv"):
+                return _c
             if pieces[0] == "var":
                 if len(pieces) == 3 and pieces[1] == "log" and pieces[2] in VAR_LOG:
                     import time as _time
@@ -503,6 +537,9 @@ class ProcDyn:
             rest = pieces[2:]
             if rest[:2] == ["task", str(pid)]:
                 rest = rest[2:]
+            _c = _x_pidfile(self, p, pr, rest)
+            if _c is not None:
+                return _c
             if rest == ["net", "dev"]:
                 return _sx().proc_net_dev(p)
             if len(rest) != 1:
@@ -615,6 +652,271 @@ class ProcDyn:
         return "".join(out).encode()
 '''
 
+EXTRA = r'''
+
+# ---------------------------------------------------------------- round 8: /proc, /sys, borg logs and repos
+import time as _time
+
+TOPFILES = ("loadavg", "stat", "cmdline", "swaps", "diskstats")
+NETFILES = ("dev", "tcp", "tcp6", "udp", "udp6", "unix", "route", "if_inet6", "snmp", "netstat", "sockstat", "arp")
+FILES += [("arch_status", 0o444), ("autogroup", 0o644), ("auxv", 0o400), ("clear_refs", 0o200),
+          ("coredump_filter", 0o644), ("cpu_resctrl_groups", 0o444), ("cpuset", 0o444), ("gid_map", 0o644),
+          ("ksm_merging_pages", 0o400), ("ksm_stat", 0o400), ("mem", 0o600),
+          ("mountinfo", 0o444), ("mountstats", 0o400), ("numa_maps", 0o444), ("oom_adj", 0o644), ("oom_score", 0o444),
+          ("pagemap", 0o400), ("patch_state", 0o400), ("personality", 0o400), ("projid_map", 0o644), ("sched", 0o644),
+          ("schedstat", 0o444), ("setgroups", 0o644), ("smaps", 0o444), ("smaps_rollup", 0o444), ("stack", 0o400),
+          ("syscall", 0o400), ("timens_offsets", 0o644), ("timers", 0o444), ("timerslack_ns", 0o644),
+          ("uid_map", 0o644)]
+BORG_LOGS = ("offsite.log", "check.log", "compact.log")
+REPO_ROOT = ["srv", "backup", "borg", "repos"]
+MAPS = [("55d0c3a1b000-55d0c3a4a000", "r--p", "00000000", 1318986, "/usr/bin/bash"),
+        ("55d0c3a4a000-55d0c3b2a000", "r-xp", "0002f000", 1318986, "/usr/bin/bash"),
+        ("55d0c3b2a000-55d0c3b5f000", "r--p", "0010f000", 1318986, "/usr/bin/bash"),
+        ("55d0c3b5f000-55d0c3b63000", "r--p", "00143000", 1318986, "/usr/bin/bash"),
+        ("55d0c3b63000-55d0c3b6c000", "rw-p", "00147000", 1318986, "/usr/bin/bash"),
+        ("55d0c3b6c000-55d0c3b77000", "rw-p", "00000000", 0, ""),
+        ("55d0c4f9e000-55d0c5112000", "rw-p", "00000000", 0, "[heap]"),
+        ("7f3b1a600000-7f3b1a8e9000", "r--p", "00000000", 1316350, "/usr/lib/locale/locale-archive"),
+        ("7f3b1a9e1000-7f3b1aa07000", "r--p", "00000000", 1317611, "/usr/lib/x86_64-linux-gnu/libc.so.6"),
+        ("7f3b1aa07000-7f3b1ab5c000", "r-xp", "00026000", 1317611, "/usr/lib/x86_64-linux-gnu/libc.so.6"),
+        ("7f3b1ab5c000-7f3b1abaf000", "r--p", "0017b000", 1317611, "/usr/lib/x86_64-linux-gnu/libc.so.6"),
+        ("7f3b1abaf000-7f3b1abb3000", "r--p", "001ce000", 1317611, "/usr/lib/x86_64-linux-gnu/libc.so.6"),
+        ("7f3b1abb3000-7f3b1abb5000", "rw-p", "001d2000", 1317611, "/usr/lib/x86_64-linux-gnu/libc.so.6"),
+        ("7f3b1abb5000-7f3b1abc2000", "rw-p", "00000000", 0, ""),
+        ("7f3b1abc2000-7f3b1abd0000", "r--p", "00000000", 1318010, "/usr/lib/x86_64-linux-gnu/libtinfo.so.6.4"),
+        ("7f3b1abd0000-7f3b1abe1000", "r-xp", "0000e000", 1318010, "/usr/lib/x86_64-linux-gnu/libtinfo.so.6.4"),
+        ("7f3b1abe1000-7f3b1abef000", "r--p", "0001f000", 1318010, "/usr/lib/x86_64-linux-gnu/libtinfo.so.6.4"),
+        ("7f3b1abef000-7f3b1abf3000", "r--p", "0002c000", 1318010, "/usr/lib/x86_64-linux-gnu/libtinfo.so.6.4"),
+        ("7f3b1abf3000-7f3b1abf4000", "rw-p", "00030000", 1318010, "/usr/lib/x86_64-linux-gnu/libtinfo.so.6.4"),
+        ("7f3b1ac0f000-7f3b1ac11000", "rw-p", "00000000", 0, ""),
+        ("7f3b1ac11000-7f3b1ac12000", "r--p", "00000000", 1317598, "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+        ("7f3b1ac12000-7f3b1ac37000", "r-xp", "00001000", 1317598, "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+        ("7f3b1ac37000-7f3b1ac41000", "r--p", "00026000", 1317598, "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+        ("7f3b1ac41000-7f3b1ac43000", "r--p", "00030000", 1317598, "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+        ("7f3b1ac43000-7f3b1ac45000", "rw-p", "00032000", 1317598, "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+        ("7ffd8c2a1000-7ffd8c2c2000", "rw-p", "00000000", 0, "[stack]"),
+        ("7ffd8c3e4000-7ffd8c3e8000", "r--p", "00000000", 0, "[vvar]"),
+        ("7ffd8c3e8000-7ffd8c3ea000", "r-xp", "00000000", 0, "[vdso]"),
+        ("ffffffffff600000-ffffffffff601000", "--xp", "00000000", 0, "[vsyscall]")]
+
+
+def _maps(pr) -> str:
+    r = random.Random(pr.pid)
+    sh1, sh2 = r.randrange(0, 0xfff) << 12, r.randrange(0, 0xffff) << 12
+    out = []
+    for rng, perm, off, ino, path in MAPS:
+        a, b = (int(x, 16) for x in rng.split("-"))
+        if a < 0x7f0000000000:
+            a, b = a + sh1 * 16, b + sh1 * 16
+        elif a < 0x7ff000000000:
+            a, b = a + sh2 * 16, b + sh2 * 16
+        elif a < 0xffffffffff600000:
+            a, b = a + sh2 * 64, b + sh2 * 64
+        dev = "08:01" if ino else "00:00"
+        line = f"{a:08x}-{b:08x} {perm} {off} {dev} {ino}"
+        out.append((line.ljust(73) + path).rstrip() if path else line)
+    if pr.exe and pr.exe != "/usr/bin/bash":
+        out = [l.replace("/usr/bin/bash", pr.exe) for l in out]
+    return "\n".join(out) + "\n"
+
+
+def _smaps(pr) -> str:
+    out = []
+    r = random.Random(pr.pid * 3)
+    for line in _maps(pr).splitlines():
+        a, b = (int(x, 16) for x in line.split()[0].split("-"))
+        size = (b - a) // 1024
+        rss = min(size, r.choice((0, 4, 8, 12, 64, size)))
+        out.append(line)
+        out += [f"{k + ':':<16}{v:>8} kB" for k, v in (("Size", size), ("KernelPageSize", 4), ("MMUPageSize", 4), ("Rss", rss),
+                ("Pss", rss // 2), ("Pss_Dirty", 0), ("Shared_Clean", rss // 2), ("Shared_Dirty", 0),
+                ("Private_Clean", rss - rss // 2), ("Private_Dirty", 0), ("Referenced", rss), ("Anonymous", 0),
+                ("KSM", 0), ("LazyFree", 0), ("AnonHugePages", 0), ("ShmemPmdMapped", 0), ("FilePmdMapped", 0),
+                ("Shared_Hugetlb", 0), ("Private_Hugetlb", 0), ("Swap", 0), ("SwapPss", 0), ("Locked", 0))]
+        out.append("THPeligible:    0")
+        perm = line.split()[1]
+        out.append("VmFlags: " + " ".join(x for x, c in (("rd", "r"), ("wr", "w"), ("ex", "x")) if c in perm) + " mr mw me sd")
+    return "\n".join(out) + "\n"
+
+
+def _mountinfo(self, user) -> bytes:
+    try:
+        from cowrie.commands import dfmount as dm
+    except Exception:
+        return b""
+    rows = self._mounts(user).decode().splitlines()
+    out = []
+    ids = {"/": 22}
+    nid = 23
+    for line in rows:
+        src, tgt, typ, opts, *_ = line.split(" ")
+        mid = 22 if tgt == "/" else nid
+        if tgt != "/":
+            nid += 1
+        ids[tgt] = mid
+        parent = 1 if tgt == "/" else max((ids[k] for k in ids if k != tgt and (tgt.startswith(k.rstrip("/") + "/"))),
+                                          default=22)
+        ma, mi = dm.devno(tgt) if tgt in dm.DEVNO or tgt.startswith("/run/user/") else (0, 30 + mid % 20)
+        vfs = ",".join(o for o in opts.split(",") if o in ("rw", "ro", "nosuid", "nodev", "noexec", "relatime", "noatime"))
+        sup = ",".join(o for o in opts.split(",") if o not in ("rw", "ro", "nosuid", "nodev", "noexec", "relatime", "noatime"))
+        shared = f"shared:{mid - 21}" if not tgt.startswith("/sys/kernel") else f"shared:{mid - 10}"
+        out.append(f"{mid} {parent} {ma}:{mi} / {tgt} {vfs} {shared} - {typ} {src} {'rw' + (',' + sup if sup else '')}")
+    return ("\n".join(out) + "\n").encode()
+
+
+ProcDyn._mountinfo = _mountinfo
+
+
+def _x_topnode(self, p, name):
+    base = self._raw(["proc"])
+    n = next((x for x in base[A_CONTENTS] if x[A_NAME] == name), None) if base else None
+    if n is not None:
+        return n
+    return _node(name, T_FILE, 0, 0, 0o100444, self.boot(p))
+
+
+def _x_jobs(self, p, out, add):
+    """the backup jobs running right now (= ps, ss, journal) get /proc/<pid> too."""
+    try:
+        jobs = _sx().running_jobs(p)
+    except Exception:
+        return
+    for j in jobs:
+        if j["pid"] in out:
+            continue
+        u = {"username": j["user"], "uid": j["uid"], "gid": j["uid"]}
+        argv = j["args"].split(" ") if not j["args"].startswith("sshd:") else [j["args"]]
+        add(j["pid"], ppid=j["ppid"], comm=(argv[0].rsplit("/", 1)[-1] if not j["args"].startswith("sshd:") else "sshd")[:15],
+            start_time=j["start"], user=u, owner=u, argv=argv, environ={}, exe=self._exe(argv[0]) if argv[0].startswith("/")
+            else "/usr/sbin/sshd", wchan="do_select", sid=j["ppid"] if j["ppid"] > 454 else j["pid"], vsz=j["vsz"],
+            rss=j["rss"], cgroup="0::/system.slice/cron.service\n" if j["ppid"] > 454 else "0::/system.slice/borg-check.service\n",
+            loginuid=4294967295, sessionid=4294967295)
+
+
+def _x_borglog(self, p, pieces):
+    base = self._raw(["var", "log", "borg"])
+    if base is None:
+        return
+    now = _time.time()
+    names = BORG_LOGS if len(pieces) == 3 else [pieces[3]]
+    newest = 0
+    for name in names:
+        n = next((x for x in base[A_CONTENTS] if x[A_NAME] == name), None)
+        if n is None or n[A_TYPE] != T_FILE:
+            continue
+        try:
+            data, mt = _sx().borg_log(p, name, now)
+        except Exception:
+            continue
+        n[4], n[6] = len(data), mt
+
+
+def _x_srv(self, p, pieces, follow):
+    """/srv/backup/borg/repos/<client>[/data[/N[/seg]]|/<file>]: the repo as borg leaves it right now."""
+    if pieces[:4] != REPO_ROOT or len(pieces) < 5:
+        return MISS
+    repo = pieces[4]
+    base = self._raw(REPO_ROOT + [repo])
+    if base is None:
+        return MISS
+    ddirs, files, idx_t = _sx().repo_children(p, repo)
+    if ddirs is None:
+        return MISS
+    uid, gid = base[2], base[3]
+    data = _node("data", T_DIR, uid, gid, 0o40700, max([d[2] for d in ddirs] or [base[6]]),
+                 [_node(dn, T_DIR, uid, gid, 0o40700, dmt,
+                        [_node(sn, T_FILE, uid, gid, 0o100600, smt, size=ssz) for sn, ssz, smt in segs],
+                        size=20480 if i < len(ddirs) - 1 else 4096 * max(1, -(-len(segs) * 16 // 4096)))
+                  for i, (dn, segs, dmt) in enumerate(ddirs)], size=4096)
+    extra = [data] + [_node(fn, T_FILE, uid, gid, 0o100600, fmt, size=fsz) for fn, fsz, fmt in files]
+    keep = ("README", "config", "lock.roster")
+    node = self._with(base, extra, drop=[x[A_NAME] for x in base[A_CONTENTS] if x[A_NAME] not in keep])
+    node[6] = max(idx_t or base[6], base[6])  # the repo dir changes when index/hints/integrity are replaced
+    return self._walk(node, pieces[5:], follow) if len(pieces) > 5 else node
+
+
+def _x_contents(self, p, pieces):
+    if pieces[0] == "srv":
+        if pieces[:4] == REPO_ROOT and len(pieces) >= 6:
+            return _sx().repo_content(p, pieces[4], pieces[5:])
+        return None
+    if pieces[0] == "var":
+        if pieces[1:3] == ["log", "borg"] and len(pieces) == 4 and pieces[3] in BORG_LOGS:
+            return _sx().borg_log(p, pieces[3], _time.time())[0]
+        return None
+    if pieces[0] == "sys":
+        name = pieces[-1]
+        if len(pieces) >= 4 and pieces[-2] == "statistics":
+            ifc = next((x for x in pieces if x in ("eth0", "lo")), None)
+            if ifc:
+                return _sx().sys_net_stat(p, ifc, name)
+        if name in ("stat", "inflight"):
+            dev = pieces[-2]
+            if re.fullmatch(r"sd[ab]\d*", dev):
+                return _sx().sys_block_stat(p, dev) if name == "stat" else b"       0        0\n"
+        return None
+    if pieces[0] == "proc" and len(pieces) == 2:
+        if pieces[1] == "loadavg":
+            return _sx().proc_loadavg(p)
+        if pieces[1] == "stat":
+            return _sx().proc_stat(p)
+        if pieces[1] == "cmdline":
+            return (_sx().kernel_cmdline() + "\n").encode()
+        if pieces[1] == "swaps":
+            return b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+        if pieces[1] == "diskstats":
+            return _sx().proc_diskstats(p)
+    return None
+
+
+def _x_pidfile(self, p, pr, rest):
+    if len(rest) == 2 and rest[0] == "net" and rest[1] in NETFILES and rest[1] != "dev":
+        if rest[1] in ("tcp", "tcp6", "udp", "udp6", "unix"):
+            return _sx().proc_net(p, rest[1])
+        return None
+    if len(rest) != 1:
+        return None
+    name = rest[0]
+    if name == "maps":
+        return _maps(pr).encode()
+    if name in ("smaps",):
+        return _smaps(pr).encode()
+    if name == "smaps_rollup":
+        size, rss, anon, data, exe = self._mem(pr)
+        return (f"55d0c3a1b000-ffffffffff601000 ---p 00000000 00:00 0                          [rollup]\n"
+                f"Rss:            {rss:8d} kB\nPss:            {rss * 2 // 3:8d} kB\nPss_Anon:       {anon:8d} kB\n"
+                f"Pss_File:       {rss * 2 // 3 - anon:8d} kB\nShared_Clean:   {rss // 3:8d} kB\n"
+                f"Private_Dirty:  {anon:8d} kB\nAnonymous:      {anon:8d} kB\nSwap:                  0 kB\n").encode()
+    if name == "mountinfo":
+        return self._mountinfo(pr.user)
+    if name in ("oom_score",):
+        return f"{666 + pr.pid % 7}\n".encode()
+    if name == "oom_adj":
+        return b"0\n"
+    if name in ("uid_map", "gid_map"):
+        return b"         0          0 4294967295\n"
+    if name == "setgroups":
+        return b"allow\n"
+    if name == "personality":
+        return b"00000000\n"
+    if name == "timerslack_ns":
+        return b"50000\n"
+    if name == "coredump_filter":
+        return b"00000033\n"
+    if name == "cpuset":
+        return b"/\n"
+    if name == "autogroup":
+        return f"/autogroup-{pr.sid % 400 + 30} nice 0\n".encode()
+    if name == "schedstat":
+        return f"{pr.pid * 1311 % 90000000} {pr.pid * 77 % 900000} {pr.pid % 300}\n".encode()
+    if name in ("pagemap", "mem", "auxv", "clear_refs", "stack", "syscall", "mountstats", "projid_map", "timens_offsets",
+                "arch_status", "cpu_resctrl_groups", "ksm_merging_pages", "ksm_stat", "patch_state", "numa_maps",
+                "timers", "sched"):
+        return b""
+    return None
+'''
+MODULE += EXTRA
+
 FS_GETFILE_OLD = '''        if path == "/":
             return self.fs
         pieces: list[str] = [piece for piece in path.strip("/").split("/") if piece]
@@ -622,7 +924,7 @@ FS_GETFILE_OLD = '''        if path == "/":
 FS_GETFILE_NEW = '''        if path == "/":
             return self.fs
         _pd = getattr(self, "procdyn", None)  ''' + MARK + '''
-        if _pd is not None and path.lstrip("/").startswith(("proc", "dev", "etc", "var/log")):
+        if _pd is not None and path.lstrip("/").startswith(("proc", "dev", "etc", "var/log", "srv/backup/borg/repos")):
             _r = _pd.getfile(path, follow_symlinks)
             if _r is not _pd.MISS:
                 return _r
@@ -661,9 +963,9 @@ for path, edits in (("src/cowrie/shell/fs.py", [(FS_GETFILE_OLD, FS_GETFILE_NEW)
     p = pathlib.Path(path)
     s = p.read_text()
     if MARK in s:
-        old_pref = 'path.lstrip("/").startswith(("proc", "dev", "etc"))'
-        if old_pref in s:  # upgrade (2026-12-10): /var/log hook
-            s = s.replace(old_pref, 'path.lstrip("/").startswith(("proc", "dev", "etc", "var/log"))')
+        new_pref = 'path.lstrip("/").startswith(("proc", "dev", "etc", "var/log", "srv/backup/borg/repos"))'
+        if path.endswith("fs.py") and new_pref not in s:  # upgrade: /var/log (12-10), borg repos (round 8) hooks
+            s = re.sub(r'path\.lstrip\("/"\)\.startswith\(\([^)]*\)\)', lambda m: new_pref, s, count=1)
             p.write_text(s)
             print(f"{path} upgraded")
             continue
