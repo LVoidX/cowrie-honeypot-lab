@@ -217,7 +217,50 @@ class _E:
                  "tmode", "ttyp", "broken", "dev")
 
 
-def _ino(path: str) -> int:
+def _real_path(path: str, fsobj: Any, follow: bool = False) -> str:
+    """Canonical path: symlinked directories on the way are resolved (/bin/x -> /usr/bin/x); the last component
+    is only resolved when follow is set (a symlink keeps its own inode, like lstat)."""
+    parts = [x for x in path.split("/") if x not in ("", ".")]
+    cur: list = []
+    hops = 0
+    i = 0
+    while i < len(parts):
+        comp = parts[i]
+        if comp == "..":
+            if cur:
+                cur.pop()
+            i += 1
+            continue
+        cand = "/" + "/".join(cur + [comp])
+        last = i == len(parts) - 1
+        node = None
+        if not last or follow:
+            try:
+                node = fsobj.getfile(cand, follow_symlinks=False)
+            except Exception:
+                node = None
+        if node is not None and node[fs.A_TYPE] == fs.T_LINK and hops < 40:
+            hops += 1
+            tgt = str(node[fs.A_TARGET] or "")
+            base = [] if tgt.startswith("/") else list(cur)
+            parts = base + [x for x in tgt.split("/") if x not in ("", ".")] + parts[i + 1:]
+            cur = []
+            i = 0
+            continue
+        cur.append(comp)
+        i += 1
+    return "/" + "/".join(cur)
+
+
+def _ino(path: str, fs=None, follow: bool = False) -> int:
+    """Inode number of path. With the session filesystem given, symlinked directories on the way are resolved
+    first, so /bin/hostname and /usr/bin/hostname share one inode; follow=True also resolves a final symlink
+    (stat -L / ls -L), otherwise a symlink keeps its own inode."""
+    if fs is not None:
+        try:
+            path = _real_path(path, fs, follow)
+        except Exception:
+            pass
     return 2 if path == "/" else 12 + zlib.crc32(path.encode("utf-8", "replace")) % 1900000
 
 
@@ -467,6 +510,18 @@ class Command_ls(HoneyPotCommand):
         return ops
 
     # ---------------------------------------------------------------- file info
+    def _gids(self) -> set:
+        """Primary + supplementary groups of the login user (= id), cached per command."""
+        g = getattr(self, "_gid_cache", None)
+        if g is None:
+            try:
+                g = set(self.fs._user_gids(self.user))
+            except Exception:
+                g = {int(self.user.get("gid", -1))}
+            g = {int(x) for x in g if x is not None}
+            self._gid_cache = g
+        return g
+
     def _can(self, node: list, bit: int) -> bool:
         uid = int(self.user.get("uid", 0))
         if uid == 0:
@@ -474,7 +529,7 @@ class Command_ls(HoneyPotCommand):
         m = node[fs.A_MODE]
         if node[fs.A_UID] == uid:
             sh = 6
-        elif node[fs.A_GID] == int(self.user.get("gid", -1)):
+        elif node[fs.A_GID] in self._gids():
             sh = 3
         else:
             sh = 0
@@ -528,7 +583,7 @@ class Command_ls(HoneyPotCommand):
             e.nlink = 2 + sum(1 for c in src[fs.A_CONTENTS] if c[fs.A_TYPE] == fs.T_DIR)
         else:
             e.nlink = 1
-        e.ino = _ino(path)
+        e.ino = _ino(path, self.fs, follow=bool(follow and node[fs.A_TYPE] == fs.T_LINK))
         if typ == "l":
             e.blocks = 0 if len(e.target or "") < 60 else 4
         else:
@@ -895,10 +950,10 @@ class Command_ls(HoneyPotCommand):
             parent = posixpath.dirname(path.rstrip("/")) or "/"
             dd = self._mk("..", parent, False)
             if d is not None:
-                d.ino = _ino(path)
+                d.ino = _ino(path, self.fs, follow=True)
                 ents.append(d)
             if dd is not None:
-                dd.ino = _ino(parent)
+                dd.ino = _ino(parent, self.fs, follow=True)
                 ents.append(dd)
         for k in kids:
             nm = k[fs.A_NAME]
@@ -1154,7 +1209,7 @@ def _build_procs(cmd: HoneyPotCommand, self_args: str) -> tuple[list, dict]:
         ni = -20 if "<" in stat_s else (19 if "N" in stat_s else 0)
         tty = str(p.get("TTY", "?"))
         d = _proc(pid=pid, ppid=ppid, user=user, uid=uid, stat=stat_s, vsz=int(p.get("VSZ") or 0), rss=int(p.get("RSS") or 0),
-                  tty=tty, time=_parse_cpu_time(p.get("TIME")), start=min(boot + pid * 0.05, now), args=args,
+                  tty=tty, time=_parse_cpu_time(p.get("TIME")), start=_pid_start(cmd, boot, pid, now), args=args,
                   comm=str(p.get("COMM") or ""), cpu=float(p.get("CPU") or 0), mem=float(p.get("MEM") or 0),
                   pgid=0 if kthread else pid, sid=0 if kthread else pid, ni=ni, tpgid=(pid if tty != "?" else -1))
         if kthread and not d["comm"]:
@@ -1813,7 +1868,39 @@ def _real_logins(cmd: HoneyPotCommand, user: str, before: float) -> list:
     return out[:500]
 
 
+def _pid_start(cmd: HoneyPotCommand, boot: float, pid: int, now: float) -> float:
+    """Start time of a long-lived process from processes.json: boot services by pid, later ones (kworkers) when the
+    box's pid counter (sysextra event history) passed their pid."""
+    if pid < 460:
+        return min(boot + pid * 0.05, now)
+    try:
+        from cowrie.commands import sysextra as _sx
+        return min(max(boot + 30, _sx.visit(cmd.protocol).H.pid_time(pid)), now)
+    except Exception:
+        return min(boot + pid * 0.05, now)
+
+
+def _visit(cmd: HoneyPotCommand):
+    try:
+        from cowrie.commands import sysextra as _sx
+        return _sx.visit(cmd.protocol)
+    except Exception:
+        return None
+
+
 def _wtmp(cmd: HoneyPotCommand) -> list:
+    """wtmp logins newest first: (login, logout|None|'gone'|down, user, tty, host). From sysextra's event history
+    (all boots, = journal / loginctl); a logout that is a sysextra._Down instance was ended by a reboot."""
+    v = _visit(cmd)
+    if v is not None:
+        try:
+            return [r[:5] for r in v.wtmp()]
+        except Exception:
+            pass
+    return _wtmp_old(cmd)
+
+
+def _wtmp_old(cmd: HoneyPotCommand) -> list:
     """Synthetic admin history + real logins + this session, newest first: (login, logout|None|'gone', user, tty, host).
     ttys are handed out like the kernel does (lowest free pts/N); this session keeps pts/0."""
     boot = _boot(cmd)
@@ -1968,14 +2055,28 @@ class Command_last(HoneyPotCommand):
         tty = _session_tty(self)
         kernel = _kernel()
         recs: list = []  # (login, logout|None, user, tty, host, kind)
+        v = _visit(self)
+        blist = v.H.boots if v is not None else [(boot, None)]
+        begins = blist[0][0]
         if self.prog == "lastb":
-            self.write(f"\nbtmp begins {_last_date(boot, True)}\n")
-            return
-        for st, en, u, tt, h in _wtmp(self):
-            recs.append((st, en, u, tt, h, "login"))
-        if extra:
-            recs.append((boot + 11, None, "runlevel", "(to lvl 5)", kernel, "runlevel"))
-        recs.append((boot, None, "reboot", "system boot", kernel, "reboot"))
+            try:
+                from cowrie.commands import sysextra as _sx
+                fails, begins = _sx.btmp_records(self.protocol)
+            except Exception:
+                fails, begins = [], boot
+            for t, u, h in reversed(fails):
+                recs.append((t, t, u, "ssh:notty", h, "fail"))
+        else:
+            for st, en, u, tt, h in _wtmp(self):
+                recs.append((st, en, u, tt, h, "login"))
+            for k, (bs, be) in enumerate(blist):
+                nxt = blist[k + 1][0] if k + 1 < len(blist) else None
+                if extra:
+                    recs.append((bs + 11.2, be, "runlevel", "(to lvl 5)", kernel, "runlevel"))
+                    if be is not None:
+                        recs.append((be - 1.1, nxt, "shutdown", "system down", kernel, "shutdown"))
+                recs.append((bs, be, "reboot", "system boot", kernel, "reboot"))
+            recs.sort(key=lambda r: -r[0])
         ttys = {u for u in users if re.match(r"^(pts/\d+|tty\S*|\d+)$", u) and u not in ("reboot",)}
         names = [u for u in users if u not in ttys]
         out = []
@@ -2006,6 +2107,8 @@ class Command_last(HoneyPotCommand):
                 tail = "   still logged in"
             elif en == "gone":
                 tail = "   gone - no logout"
+            elif type(en).__name__ == "_Down":
+                tail = (" - down                     " if full else " - down   ") + _dur_str(en - st)
             else:
                 el = _last_date(en, True) if full else _hm(en)
                 tail = f" - {el}" + ("  " if (not full and time.localtime(en).tm_yday == time.localtime(st).tm_yday) else " ") + _dur_str(en - st)
@@ -2022,7 +2125,7 @@ class Command_last(HoneyPotCommand):
                 line = f"{ut:<{uw}} {tt2:<12} {hh:<16} {when}{tail}"
             lines.append(line)
         self.write("".join(ln + "\n" for ln in lines))
-        self.write(f"\nwtmp begins {_last_date(boot, True)}\n")
+        self.write(f"\n{self.logfile} begins {_last_date(begins, True)}\n")
 
     def _parse_time(self, v: str) -> float:
         v = v.strip()

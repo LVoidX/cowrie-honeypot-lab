@@ -57,3 +57,26 @@ else:
     assert s.count(old) == 1
     p.write_text(s.replace(old, new))
     print("protocol order patched")
+
+# Session cap: transport.py set a 300 s timeout after login and never reset it, so EVERY ssh session was cut at
+# exactly 5:00 (an auditor spotted the identical 5:00 durations in `last`). Real sshd has no cap. Reset it on every
+# received packet (= idle timeout), and raise both idle timeouts to 15 min.
+p = pathlib.Path("src/cowrie/ssh/transport.py")
+s = p.read_text()
+if "relink patch: idle" not in s:
+    old = '''        packets.
+
+        @type data: C{str}'''
+    assert s.count(old) == 1
+    i = s.index(old)
+    j = s.index('"""', i) + 3  # end of the docstring
+    s = s[:j] + "\n        if getattr(self, \"timeOut\", None):  # relink patch: idle, not absolute\n            self.resetTimeout()" + s[j:]
+    s = s.replace('"honeypot", "interactive_timeout", fallback=300', '"honeypot", "interactive_timeout", fallback=900')
+    p.write_text(s)
+    print("transport idle timeout patched")
+p = pathlib.Path("src/cowrie/shell/protocol.py")
+s = p.read_text()
+if '"idle_timeout", fallback=900' not in s:
+    s = s.replace('"honeypot", "idle_timeout", fallback=180', '"honeypot", "idle_timeout", fallback=900')
+    p.write_text(s)
+    print("shell idle timeout 900")

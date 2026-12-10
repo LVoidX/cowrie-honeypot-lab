@@ -16,6 +16,7 @@
 # [honeypot] hostname / boot_epoch and [shell] kernel_version / kernel_build_string from cowrie.cfg.
 from __future__ import annotations
 
+import calendar
 import difflib
 import fnmatch
 import getopt
@@ -205,19 +206,19 @@ _u("user-runtime-dir@{uid}.service", "User Runtime Directory /run/user/{uid}", s
 # --- backup job: borg-check (weekly Sun 05:00, last run ok); add further backup units the same way ---
 _u("borg-check.service", "Verify borg repositories", active="inactive", sub="dead", enabled="static",
    path="/etc/systemd/system/borg-check.service", oneshot=True, ran_by="borg-check.timer", cpu_ran="41min 17s",
-   exec_start="/usr/local/bin/borg-check-all", run_secs=2477, user="root",
+   exec_start="/usr/local/sbin/borg-check-all", run_secs=2477, user="root", pid_inc=34,
    unit_text="[Unit]\nDescription=Verify borg repositories\nAfter=srv-backup.mount\nRequires=srv-backup.mount\n\n"
-             "[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart=/usr/local/bin/borg-check-all\n")
+             "[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart=/usr/local/sbin/borg-check-all\n")
 _u("borg-check.timer", "Weekly borg repository check", enabled="enabled", preset="enabled", at=11,
-   path="/etc/systemd/system/borg-check.timer", svc="borg-check.service", sched=[(6, 5, 0, 0)],
+   path="/etc/systemd/system/borg-check.timer", svc="borg-check.service", sched=[(6, 5, 0, 0)], jit=900,
    unit_text="[Unit]\nDescription=Weekly borg repository check\n\n[Timer]\nOnCalendar=Sun *-*-* 05:00:00\n"
-             "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
+             "RandomizedDelaySec=15min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n")
 # --- standard Debian timers and their (inactive) services ---
 for _t, _d, _sd, _sched, _ss in [
     ("apt-daily", "Daily apt download activities", "Daily apt download activities",
-     [(None, 6, 41, 12), (None, 18, 23, 40)], "apt-get update"),
+     [(None, 6, 0, 0), (None, 18, 0, 0)], "apt-get update"),
     ("apt-daily-upgrade", "Daily apt upgrade and clean activities", "Daily apt upgrade and clean activities",
-     [(None, 6, 52, 7)], "apt-get upgrade"),
+     [(None, 6, 0, 0)], "apt-get upgrade"),
     ("dpkg-db-backup", "Daily dpkg database backup timer", "Daily dpkg database backup service",
      [(None, 0, 0, 0)], "/usr/libexec/dpkg/dpkg-db-backup"),
     ("e2scrub_all", "Periodic ext4 Online Metadata Check for All Filesystems",
@@ -235,6 +236,14 @@ for _t, _d, _sd, _sched, _ss in [
        at=11, svc=_t + ".service", sched=_sched, path=_SYS + _t + ".timer")
     _u(_t + ".service", _sd, active="inactive", sub="dead", enabled="static", oneshot=True, ran_by=_t + ".timer",
        exec_start=_ss, run_secs=4, cpu_ran="38ms", user="root")
+# real Debian timer settings: RandomizedDelaySec (jit), OnBootSec/OnUnitActiveSec (boot_rel); run time + pids used
+for _n, _kw in [("apt-daily.timer", dict(jit=43200)), ("apt-daily-upgrade.timer", dict(jit=3600)),
+                ("fstrim.timer", dict(jit=6000)), ("systemd-tmpfiles-clean.timer", dict(boot_rel=(900, 86400))),
+                ("apt-daily.service", dict(run_secs=14, pid_inc=170)), ("apt-daily-upgrade.service", dict(run_secs=23, pid_inc=240)),
+                ("man-db.service", dict(run_secs=9, pid_inc=38)), ("logrotate.service", dict(run_secs=2, pid_inc=12)),
+                ("dpkg-db-backup.service", dict(run_secs=1, pid_inc=9)), ("e2scrub_all.service", dict(run_secs=1, pid_inc=7)),
+                ("fstrim.service", dict(run_secs=1, pid_inc=4))]:
+    next(_x for _x in UNITS if _x["name"] == _n).update(_kw)
 # --- sockets, mounts, targets, slices ---
 for _n, _d in [("dbus.socket", "D-Bus System Message Bus Socket"), ("systemd-initctl.socket", "initctl Compatibility Named Pipe"),
                ("systemd-journald-audit.socket", "Journal Audit Socket"),
@@ -321,7 +330,7 @@ SYSCTL = {
     "fs.pipe-user-pages-soft": "16384", "fs.protected_fifos": "1", "fs.protected_hardlinks": "1",
     "fs.protected_regular": "2", "fs.protected_symlinks": "1", "fs.suid_dumpable": "0",
     "kernel.acct": "4\t2\t30", "kernel.core_pattern": "core", "kernel.core_uses_pid": "0",
-    "kernel.ctrl-alt-del": "0", "kernel.dmesg_restrict": "0", "kernel.domainname": "(none)",
+    "kernel.ctrl-alt-del": "0", "kernel.dmesg_restrict": "1", "kernel.domainname": "(none)",
     "kernel.hostname": "{host}", "kernel.hung_task_timeout_secs": "120", "kernel.keys.maxkeys": "200",
     "kernel.kptr_restrict": "1", "kernel.modules_disabled": "0", "kernel.msgmax": "8192", "kernel.msgmnb": "16384",
     "kernel.msgmni": "7922", "kernel.ngroups_max": "65536", "kernel.nmi_watchdog": "0", "kernel.numa_balancing": "0",
@@ -628,6 +637,966 @@ def schedule_times(sched, t0: float, t1: float):
     return sorted(res)
 
 
+# =====================================================================================================
+# EVENT HISTORY (2026-12-10): ONE deterministic past of the box, shared by journalctl, systemctl status /
+# list-timers, loginctl (session numbers), last/lastb/wtmp (fmtcmds), ps (session + kworker pids), ip -s link,
+# /proc/net/dev and /var/log/rsyncd.log (procdyn). Pure function of [honeypot] hostname + boot_epoch; the only
+# per-visitor parts are the visitor's own earlier logins (Cowrie's json logs, same IP only) and this login.
+#   boots     Mon Oct 26 03:13:58 (maintenance) -> Nov 4 03:02:55 mark `sudo reboot`; short boot 03:03:48-03:11:13
+#             (root reboots again); current boot = boot_epoch. Journal and wtmp begin with the Oct 26 boot.
+#   pids      one counter per boot: ~455 after boot, every process start in time order takes the next pids plus
+#             background drift (PID_RATE/s, jittered); this login's sshd sits between its neighbours (place()).
+#   sessions  logind numbers count every ssh session of the boot (borg pushes, admin logins, the visitor's own
+#             earlier logins) in time order; this login = number of earlier sessions + 1.
+# =====================================================================================================
+import bisect as _bisect
+import base64 as _b64
+import threading as _threading
+from types import SimpleNamespace as _NS
+
+DAY = 86400
+PID_RATE = 0.041  # background pids per second (short-lived helpers that never reach the journal)
+PHIL_FP = "ED25519 SHA256:FXgoEsMMM7luercu+zmBfBvzmJx/09BtQMzML9eHFqY"  # mark@ws-mja, ~mark/.ssh/authorized_keys
+ADMIN_HOSTS = ["10.0.3.14", "10.0.3.14", "10.0.3.14", "10.0.3.22", "10.9.0.6", "10.9.0.6"]
+# (client, ip, minute after 00:00 UTC its nightly `borg create` connects, duration range s, GB sent range)
+BORG_CLIENTS = [("sql01", "10.40.7.11", 64, (300, 760), (7.0, 13.5)), ("www01", "10.40.7.12", 81, (140, 420), (1.1, 2.6)),
+                ("nas01", "10.40.7.14", 99, (480, 1560), (3.0, 8.5)), ("smtp01", "10.40.7.15", 126, (190, 600), (0.9, 2.2))]
+# /etc/crontab + /etc/cron.d: (weekday 0=Mon..6=Sun|None, day of month|None, hour (-1 = every hour), minute, user,
+# command as cron logs it, run time range s, pids used)
+CRON_JOBS = [
+    (None, None, -1, 17, "root", "cd / && run-parts --report /etc/cron.hourly", (0.004, 0.05), 3),
+    (None, None, 3, 10, "root", "test -e /run/systemd/system || SERVICE_MODE=1 /sbin/e2scrub_all -A -r", (0.003, 0.02), 2),
+    (None, None, 3, 15, "root", "/usr/local/sbin/offsite-sync >> /var/log/borg/offsite.log 2>&1", None, 64),
+    (6, None, 3, 30, "root", "test -e /run/systemd/system || SERVICE_MODE=1 "
+                             "/usr/lib/x86_64-linux-gnu/e2fsprogs/e2scrub_all_cron", (0.003, 0.02), 2),
+    (None, None, 6, 25, "root", "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }", (0.2, 1.4), 14),
+    (6, None, 6, 30, "borg", 'for r in /srv/backup/borg/repos/*/; do borg compact "$r"; done >> /var/log/borg/compact.log 2>&1',
+     (140, 900), 16),
+    (6, None, 6, 47, "root", "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.weekly; }", (0.1, 0.8), 6),
+    (None, 1, 6, 52, "root", "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.monthly; }", (0.05, 0.3), 4),
+]
+SUDO_CMDS = ["/usr/bin/tail -n 50 /var/log/borg/offsite.log", "/usr/bin/tail /var/log/borg/check.log",
+             "/usr/bin/tail -n 20 /var/log/borg/offsite.log", "/usr/bin/ls -la /var/log/borg",
+             "/usr/bin/journalctl -u borg-check.service -n 50", "/usr/bin/systemctl status borg-check.service",
+             "/usr/bin/df -h /srv/backup", "/usr/bin/apt update", "/usr/bin/apt list --upgradable", "/usr/bin/crontab -l",
+             "/usr/bin/less /var/log/borg/compact.log", "/usr/bin/du -sh /srv/backup/borg/repos",
+             "/usr/bin/systemctl list-timers", "/usr/bin/tail -n 30 /var/log/borg/compact.log"]
+NOISE_USERS = ("admin user test ubuntu oracle postgres ftpuser git pi guest support deploy debian centos ec2-user jenkins "
+               "hadoop minecraft steam mysql server ubnt test1 user1 dev www nagios backup testuser sa tomcat es elastic "
+               "ansible docker kafka zabbix odoo sftp nginx demo vagrant administrator bitcoin sol solana validator ftp "
+               "ts3 teamspeak mc admin1 user2 web redis gitlab apache dmdba ali hdfs flink ftptest sshd linux hduser node "
+               "app tester operator ubuntu1 dspace kali master mongodb oscar steam1 test2 webadmin www-data").split()
+NOISE_FIRST = [2, 5, 14, 23, 27, 31, 36, 37, 39, 41, 42, 43, 45, 46, 47, 49, 51, 58, 59, 60, 61, 62, 64, 66, 67, 68, 77, 78,
+               79, 80, 81, 82, 85, 87, 88, 89, 91, 92, 93, 94, 95, 101, 103, 104, 106, 107, 109, 110, 111, 112, 113, 114,
+               115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 134, 137, 138, 139, 140, 141, 143, 144, 146, 147,
+               149, 150, 152, 154, 157, 159, 160, 161, 162, 164, 165, 167, 170, 171, 175, 176, 177, 178, 179, 180, 181,
+               182, 183, 185, 186, 187, 188, 189, 190, 191, 193, 194, 195, 196, 197, 200, 201, 202, 203, 204, 205, 206,
+               207, 209, 210, 211, 212, 213, 216, 217, 218, 219, 220, 221, 222, 223]
+NOISE_SKIP = ("198.51.100.7", "203.0.113.20")
+RSYNC_SINCE = (2025, 3, 20)  # rsyncd.conf is dated 2025-03-19 14:55: first push the night after
+RSYNC_TOTAL0 = 18_731_402_117  # www01-static "total size" on the first night; random walk from there
+J_T, J_ID, J_PID, J_MSG, J_UNIT, J_KERN, J_PRIO = range(7)
+
+
+def boots(b0: float):
+    """[(start, end|None)] oldest first; the last one is the running boot."""
+    b0 = float(b0)
+    return [(b0 - 9 * DAY + 118, b0 - 545), (b0 - 492, b0 - 47), (b0, None)]
+
+
+def _gm_day(day: int):
+    return time.gmtime(day * DAY)
+
+
+def _client_fp(name: str) -> str:
+    return "ED25519 SHA256:" + _b64.b64encode(hashlib.sha256(("borg-client-key:" + name).encode()).digest()).decode().rstrip("=")
+
+
+def _pub_ip(r) -> str:
+    while True:
+        a, b = r.choice(NOISE_FIRST), r.randint(0, 255)
+        ip = f"{a}.{b}.{r.randint(0, 255)}.{r.randint(1, 254)}"
+        if ip not in NOISE_SKIP and not (a == 158 and b == 178):
+            return ip
+
+
+def _cpu_str(s: float) -> str:
+    """systemd 'Consumed ... CPU time' format."""
+    if s >= 60:
+        m, sec = divmod(s, 60)
+        return f"{int(m)}min {sec:.3f}s"
+    if s >= 1:
+        return f"{s:.3f}s"
+    return f"{max(1, int(s * 1000))}ms"
+
+
+def timer_fires(host: str, u: dict, t0: float, t1: float, bs: float | None = None):
+    """Activation times of timer u in [t0, t1]: OnCalendar + a per-activation RandomizedDelaySec draw, or
+    OnBootSec/OnUnitActiveSec ('boot_rel') counted from boot start bs."""
+    jit = float(u.get("jit", 0) or 0)
+    out = []
+    if u.get("boot_rel") and bs is not None:
+        first, period = u["boot_rel"]
+        t = bs + first
+        while t <= t1:
+            if t >= t0:
+                out.append(t)
+            t += period + 2.7
+        return out
+    for t in schedule_times(u.get("sched") or [], t0 - jit, t1):
+        d = random.Random(f"{host}:{u['name']}:{int(t)}").uniform(0, jit) if jit else 0.0
+        if t0 <= t + d <= t1:
+            out.append(t + d + random.Random(f"{host}:{u['name']}:ms:{int(t)}").uniform(0.001, 0.09))
+    return out
+
+
+class _Ref:
+    __slots__ = ("pid",)
+
+    def __init__(self):
+        self.pid = 0
+
+
+def _rsync_night(host: str, day: int):
+    r = random.Random(f"{host}:rsync:{day}")
+    st = day * DAY + 7627 + r.uniform(-45, 32)
+    return st, r.uniform(23, 46), r.randint(1040, 1460), r.randint(14_800_000, 96_000_000)
+
+
+_RS_TOTALS: dict = {}
+
+
+def _rsync_total(host: str, day: int) -> int:
+    d0 = int(calendar.timegm((*RSYNC_SINCE, 0, 0, 0)) // DAY)
+    tab = _RS_TOTALS.setdefault(host, [RSYNC_TOTAL0])
+    while len(tab) <= day - d0:
+        r = random.Random(f"{host}:rstotal:{d0 + len(tab)}")
+        step = r.randint(-11_500_000, 16_500_000) if r.random() < 0.8 else r.randint(-160_000_000, 240_000_000)
+        tab.append(max(10_000_000_000, tab[-1] + step))
+    return tab[max(0, day - d0)]
+
+
+class History:
+    """The box's past for all boots up to `upto` (shared by all sessions)."""
+
+    def __init__(self, host: str, b0: float, upto: float):
+        self.host, self.b0, self.upto = host, float(b0), float(upto)
+        self.boots = boots(b0)
+        self.krel = CowrieConfig.get("shell", "kernel_version", fallback=KERNEL_FALLBACK[0])
+        self.kver = CowrieConfig.get("shell", "kernel_build_string", fallback=KERNEL_FALLBACK[1])
+        self.raw: list = []
+        self.procs: list = [[] for _ in self.boots]
+        self.sessions: list = []
+        self.xin: list = []  # current boot inbound bulk transfers (st, en, bytes)
+        self.xout: list = []
+        self.rsync: list = []  # (st, en, ref, sent, recv, total)
+        self.runs: dict = {}  # service -> [(st, en, ref, bi, cpu_s)]
+        self.fails: list = []  # (t, user, ip) failed authentications (btmp)
+        self._seq = 0
+        self.pool = [_pub_ip(random.Random(f"{host}:pool:{i}")) for i in range(260)]
+        for bi, (bs, be) in enumerate(self.boots):
+            self._gen_boot(bi, bs, be)
+        self._gen_admin()
+        self._gen_sessions()
+        self._assign()
+
+    # ------------------------------------------------------------------ helpers
+    def add(self, t, ident, pid, msg, unit=None, prio=6, sk=None, kern=False):
+        self.raw.append((t, ident, pid, msg, unit, kern, prio, sk))
+
+    def proc(self, bi, t, inc):
+        ref = _Ref()
+        self.procs[bi].append((t, self._seq, inc, ref))
+        self._seq += 1
+        return ref
+
+    def boot_index(self, t: float) -> int:
+        bi = 0
+        for i, (bs, _be) in enumerate(self.boots):
+            if t >= bs:
+                bi = i
+        return bi
+
+    def boot_end(self, bi: int) -> float:
+        be = self.boots[bi][1]
+        return self.upto if be is None else be
+
+    def unit(self, name):
+        return next((x for x in UNITS if x["name"] == name), None)
+
+    # ------------------------------------------------------------------ per boot
+    def _gen_boot(self, bi, bs, be):
+        end = self.boot_end(bi)
+        self._boot_lines(bi, bs)
+        for day in range(int(bs // DAY), int(end // DAY) + 1):
+            D = day * DAY
+            wd = (day + 3) % 7
+            nightly = self._borg(bi, bs, end, D, day)
+            self._cron(bi, bs, end, D, day, wd, nightly)
+            self._rsync(bi, bs, end, day)
+            self._noise(bi, bs, end, D, day)
+        self._timers(bi, bs, end)
+        if be is not None:
+            self._shutdown_lines(bi, be)
+
+    def _boot_lines(self, bi, b):
+        add = self.add
+        rootuuid = Base.FS_UUIDS["sda1"]
+        krel, kver = self.krel, self.kver
+        for dt, msg in [(0.0, f"Linux version {krel} (debian-kernel@lists.debian.org) (gcc-12 (Debian 12.2.0-14) 12.2.0, "
+                              f"GNU ld (GNU Binutils for Debian) 2.40) {kver}"),
+                        (0.0, f"Command line: BOOT_IMAGE=/boot/vmlinuz-{krel} root=UUID={rootuuid} ro console=tty0 "
+                              "console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0"),
+                        (0.0, "DMI: QEMU Standard PC (Q35 + ICH9, 2009), BIOS 1.16.2-debian-1.16.2-1 04/01/2014"),
+                        (0.0, "Hypervisor detected: KVM"),
+                        (0.9, "scsi 2:0:0:0: Direct-Access     QEMU     QEMU HARDDISK    2.5+ PQ: 0 ANSI: 5"),
+                        (0.9, "sd 2:0:0:0: [sda] 104857600 512-byte logical blocks: (53.7 GB/50.0 GiB)"),
+                        (0.9, "sd 2:0:0:1: [sdb] 3907029168 512-byte logical blocks: (2.00 TB/1.82 TiB)"),
+                        (1.0, " sda: sda1 sda14 sda15"), (1.0, " sdb: sdb1"),
+                        (2.6, "EXT4-fs (sda1): mounted filesystem with ordered data mode. Quota mode: none.")]:
+            add(b + dt, "kernel", 0, msg, kern=True)
+        add(b + 3.1, "systemd", 1, f"systemd {SYSTEMD_VERSION} running in system mode (+PAM +AUDIT +SELINUX +APPARMOR +IMA "
+                                   "+SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN "
+                                   "+IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 "
+                                   "+LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified)")
+        add(b + 3.1, "systemd", 1, "Detected virtualization kvm.")
+        add(b + 3.1, "systemd", 1, "Detected architecture x86-64.")
+        add(b + 3.2, "systemd", 1, f"Hostname set to <{self.host}>.")
+        add(b + 3.9, "systemd", 1, "Queued start job for default target multi-user.target.")
+        add(b + 4.2, "systemd-journald", 187, "Journal started", "systemd-journald.service")
+        add(b + 5.3, "kernel", 0, "EXT4-fs (sdb1): mounted filesystem with ordered data mode. Quota mode: none.", kern=True)
+        add(b + 5.4, "systemd", 1, "Mounted srv-backup.mount - /srv/backup.", "srv-backup.mount")
+        for u in UNITS:
+            if u["kind"] == "service" and u.get("pid") and not u.get("dynamic"):
+                add(b + u["at"], "systemd", 1, f"Started {u['name']} - {u['desc']}.", u["name"])
+        add(b + 10.1, "systemd-logind", 388, "New seat seat0.", "systemd-logind.service")
+        add(b + 10.1, "systemd-logind", 388, "Watching system buttons on /dev/input/event0 (Power Button)",
+            "systemd-logind.service")
+        add(b + 10.4, "sshd", 397, "Server listening on 0.0.0.0 port 22.", "ssh.service")
+        add(b + 10.4, "sshd", 397, "Server listening on :: port 22.", "ssh.service")
+        add(b + 11.2, "cron", 382, "(CRON) INFO (pidfile fd = 3)", "cron.service")
+        add(b + 11.2, "cron", 382, "(CRON) INFO (Running @reboot jobs)", "cron.service")
+        add(b + 12.8, "systemd", 1, "Reached target multi-user.target - Multi-User System.")
+        add(b + 12.9, "systemd", 1, f"Startup finished in 2.416s (kernel) + 10.512s (userspace) = 12.928s.")
+        add(b + 14.0, "systemd-timesyncd", 365, f"Initial clock synchronization to {gm(b + 14, '%a %Y-%m-%d %H:%M:%S')} UTC.",
+            "systemd-timesyncd.service")
+
+    def _shutdown_lines(self, bi, be):
+        add = self.add
+        t = be - 2.4
+        add(t, "systemd-logind", 388, "The system will reboot now!", "systemd-logind.service")
+        add(t + 0.002, "systemd-logind", 388, "System is rebooting.", "systemd-logind.service")
+        steps = ["Stopped target multi-user.target - Multi-User System.",
+                 "Stopping cron.service - Regular background program processing daemon...",
+                 "Stopping rsync.service - fast remote file copy program daemon...",
+                 "Stopping ssh.service - OpenBSD Secure Shell server...",
+                 "Stopping systemd-logind.service - User Login Management..."]
+        for i, m in enumerate(steps):
+            add(t + 0.05 + i * 0.001, "systemd", 1, m)
+        add(t + 0.06, "sshd", 397, "Received signal 15; terminating.", "ssh.service")
+        for i, (n, d) in enumerate([("cron.service", "Regular background program processing daemon"),
+                                    ("rsync.service", "fast remote file copy program daemon"),
+                                    ("ssh.service", "OpenBSD Secure Shell server"),
+                                    ("systemd-logind.service", "User Login Management")]):
+            add(t + 0.08 + i * 0.01, "systemd", 1, f"{n}: Deactivated successfully.", n)
+            add(t + 0.08 + i * 0.01, "systemd", 1, f"Stopped {n} - {d}.", n)
+        for i, m in enumerate(["Unmounting srv-backup.mount - /srv/backup...", "srv-backup.mount: Deactivated successfully.",
+                               "Unmounted srv-backup.mount - /srv/backup.", "Reached target shutdown.target - System Shutdown.",
+                               "Reached target final.target - Late Shutdown Services.",
+                               "systemd-reboot.service: Deactivated successfully.", "Finished systemd-reboot.service - System Reboot.",
+                               "Reached target reboot.target - System Reboot.", "Shutting down."]):
+            add(t + 1.2 + i * 0.05, "systemd", 1, m)
+        add(t + 1.9, "systemd-journald", 187, "Journal stopped", "systemd-journald.service")
+
+    def _borg(self, bi, bs, end, D, day):
+        r = random.Random(f"{self.host}:borg:{day}")
+        tot = 0
+        for name, ip, m0, dur, gb in BORG_CLIENTS:
+            st = D + m0 * 60 + r.uniform(-540, 540)
+            du = r.uniform(*dur)
+            nb = int(r.uniform(*gb) * 1e9)
+            port = r.randint(32768, 60999)
+            if not (bs + 600 <= st and st + du <= end - 30):
+                continue
+            self.sessions.append(dict(st=st, en=st + du, user="borg", uid=1001, home="/srv/backup/borg", host=ip,
+                                      port=port, auth="publickey", fp=_client_fp(name), bi=bi, kind="borg",
+                                      key=("b", day, name), down=False, cpu=du * r.uniform(0.18, 0.4), sudo=[]))
+            if bi == len(self.boots) - 1:
+                self.xin.append((st + 1.5, st + du - 1, nb))
+            tot += nb
+        return tot
+
+    def _cron(self, bi, bs, end, D, day, wd, nightly):
+        add = self.add
+        r = random.Random(f"{self.host}:cron:{day}")
+        dom = _gm_day(day).tm_mday
+        for dow, dmon, h, m, user, cmd, dur, inc in CRON_JOBS:
+            if (dow is not None and dow != wd) or (dmon is not None and dmon != dom):
+                continue
+            for hh in (range(24) if h < 0 else (h,)):
+                t = D + hh * 3600 + m * 60 + 1 + r.uniform(0.003, 0.08)
+                if dur is None:  # offsite-sync: uploads what the clients sent tonight
+                    nb = int(nightly * r.uniform(0.80, 0.96))
+                    d = max(200.0, nb / r.uniform(19e6, 46e6))
+                else:
+                    nb, d = 0, r.uniform(*dur)
+                if not (bs + 60 <= t and t + d <= end - 3):
+                    continue
+                ref = self.proc(bi, t, inc)
+                uid = 1001 if user == "borg" else 0
+                add(t, "CRON", ref, f"pam_unix(cron:session): session opened for user {user}(uid={uid}) by (uid=0)", "cron.service")
+                add(t + 0.0004, "CRON", ref, f"({user}) CMD ({cmd})", "cron.service")
+                add(t + d, "CRON", ref, f"pam_unix(cron:session): session closed for user {user}", "cron.service")
+                if nb and bi == len(self.boots) - 1:
+                    self.xout.append((t + 4, t + d - 2, nb))
+
+    def _rsync(self, bi, bs, end, day):
+        st, du, sent, recv = _rsync_night(self.host, day)
+        if bs + 300 <= st and st + du <= end - 5:
+            ref = self.proc(bi, st, 3)
+            self.rsync.append((st, st + du, ref, sent, recv, _rsync_total(self.host, day)))
+            if bi == len(self.boots) - 1:
+                self.xin.append((st, st + du, recv))
+
+    def _noise(self, bi, bs, end, D, day):
+        r = random.Random(f"{self.host}:noise:{day}")
+        attackers = []
+        for _ in range(r.randint(30, 58)):
+            n = min(90, 1 + int(r.paretovariate(1.25)))
+            attackers.append((n, r.choice([(2.0, 9.0), (6.0, 40.0), (30.0, 420.0)])))
+        if r.random() < 0.16:  # a dictionary run from one host
+            attackers.append((r.randint(180, 560), (2.5, 11.0)))
+        for n, gap in attackers:
+            ip = r.choice(self.pool) if r.random() < 0.55 else _pub_ip(r)
+            rootbot = r.random() < 0.38
+            t = D + r.uniform(0, DAY)
+            for _ in range(n):
+                if bs + 40 <= t <= end - 8:
+                    self._attempt(bi, t, ip, r, rootbot)
+                t += r.uniform(*gap)
+
+    def _attempt(self, bi, t, ip, r, rootbot):
+        add, S = self.add, "ssh.service"
+        ref = self.proc(bi, t, 2)
+        port = r.randint(32768, 60999) if r.random() < 0.82 else r.randint(1024, 65535)
+        k = r.random()
+        if k < 0.13:
+            v = r.randrange(5)
+            if v == 0:
+                add(t, "sshd", ref, f"Connection closed by {ip} port {port} [preauth]", S)
+            elif v == 1:
+                add(t, "sshd", ref, "error: kex_exchange_identification: Connection closed by remote host", S, prio=3)
+                add(t, "sshd", ref, f"Connection closed by {ip} port {port}", S)
+            elif v == 2:
+                add(t, "sshd", ref, "error: kex_exchange_identification: read: Connection reset by peer", S, prio=3)
+                add(t, "sshd", ref, f"Connection reset by {ip} port {port}", S)
+            elif v == 3:
+                add(t, "sshd", ref, f"banner exchange: Connection from {ip} port {port}: invalid format", S)
+            else:
+                add(t + 0.2, "sshd", ref, f"Unable to negotiate with {ip} port {port}: no matching host key type found. "
+                                          "Their offer: ssh-rsa,ssh-dss [preauth]", S)
+            return
+        user = "root" if (rootbot or r.random() < 0.18) else r.choice(NOISE_USERS)
+        bye = r.random() < 0.78
+        if user == "root":
+            add(t + 1.6, "sshd", ref, f"pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= "
+                                      f"rhost={ip}  user=root", S, prio=5)
+            add(t + 3.4, "sshd", ref, f"Failed password for root from {ip} port {port} ssh2", S)
+            self.fails.append((t + 3.4, "root", ip))
+            if bye:
+                add(t + 3.9, "sshd", ref, f"Received disconnect from {ip} port {port}:11: Bye Bye [preauth]", S)
+                add(t + 3.9, "sshd", ref, f"Disconnected from authenticating user root {ip} port {port} [preauth]", S)
+            else:
+                add(t + 4.1, "sshd", ref, f"Connection closed by authenticating user root {ip} port {port} [preauth]", S)
+            return
+        add(t, "sshd", ref, f"Invalid user {user} from {ip} port {port}", S)
+        add(t + 1.5, "sshd", ref, "pam_unix(sshd:auth): check pass; user unknown", S, prio=5)
+        add(t + 1.5, "sshd", ref, f"pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= "
+                                  f"rhost={ip}", S, prio=5)
+        add(t + 3.3, "sshd", ref, f"Failed password for invalid user {user} from {ip} port {port} ssh2", S)
+        self.fails.append((t + 3.3, user, ip))
+        if bye:
+            add(t + 3.8, "sshd", ref, f"Received disconnect from {ip} port {port}:11: Bye Bye [preauth]", S)
+            add(t + 3.8, "sshd", ref, f"Disconnected from invalid user {user} {ip} port {port} [preauth]", S)
+        else:
+            add(t + 4.0, "sshd", ref, f"Connection closed by invalid user {user} {ip} port {port} [preauth]", S)
+
+    def _timers(self, bi, bs, end):
+        add = self.add
+        for u in UNITS:
+            if u["kind"] != "timer":
+                continue
+            svc = self.unit(u["svc"])
+            if not svc:
+                continue
+            n, d = svc["name"], svc["desc"]
+            for t in timer_fires(self.host, u, bs + 60, end, bs):
+                r = random.Random(f"{self.host}:run:{n}:{int(t)}")
+                base = svc.get("run_secs", 3)
+                run = base * r.uniform(0.84, 1.22) if base > 60 else base * r.uniform(0.6, 1.5)
+                if t + run > end - 3:
+                    continue
+                ref = self.proc(bi, t, svc.get("pid_inc", 6))
+                cpu = run * r.uniform(0.86, 0.97) if base > 60 else run * r.uniform(0.004, 0.02)
+                self.runs.setdefault(n, []).append((t, t + run, ref, bi, cpu))
+                add(t, "systemd", 1, f"Starting {n} - {d}...", n)
+                add(t + run, "systemd", 1, f"{n}: Deactivated successfully.", n)
+                add(t + run, "systemd", 1, f"Finished {n} - {d}.", n)
+                if base > 60:
+                    add(t + run, "systemd", 1, f"{n}: Consumed {_cpu_str(cpu)} CPU time.", n)
+
+    # ------------------------------------------------------------------ admin logins (= wtmp)
+    def _gen_admin(self):
+        out = []
+        b2 = self.boots[0][0]
+        for day in range(int(b2 // DAY), int(self.upto // DAY) + 1):
+            base = day * DAY
+            t = time.gmtime(base + 7200)
+            rng = random.Random(f"fmt-last-{t.tm_year}-{t.tm_mon}-{t.tm_mday}")  # = fmtcmds' former _history
+            weekday = t.tm_wday < 5
+            cnt = rng.choice([0, 1, 1, 1, 2, 2, 3]) if weekday else rng.choice([0, 0, 0, 0, 1])
+            lo, hi = (8 * 60 + 5, 18 * 60 + 30) if weekday else (10 * 60, 22 * 60)
+            starts = sorted(rng.randint(lo, hi) for _ in range(cnt))
+            prev_end = 0.0
+            for sm in starts:
+                st = base + sm * 60 + rng.randint(0, 59)
+                u = rng.random()
+                dur = rng.randint(190, 1500) if u < 0.55 else (rng.randint(1500, 5400) if u < 0.85 else rng.randint(5400, 14400))
+                host = rng.choice(ADMIN_HOSTS)
+                rng.random()
+                if st < prev_end + 120:
+                    continue
+                en = st + dur
+                prev_end = en
+                bi = self.boot_index(st)
+                bs, be = self.boots[bi]
+                if st < bs + 3600 or (be is not None and en > be - 60):
+                    continue
+                out.append(dict(st=st, en=en, user="mark", host=host, bi=bi, down=False))
+        (b2s, b2e), (b1s, b1e), (b0s, _x) = self.boots
+        r0 = random.Random("fmt-root-" + str(int(self.b0)))
+        s0 = self.b0 + 540 + r0.randint(0, 120)
+        out.append(dict(st=s0, en=s0 + 1800 + r0.randint(0, 1700), user="root", host="10.0.3.14", bi=2, down=False))
+        out.append(dict(st=b1s + 151.3, en=b1e, user="root", host="10.0.3.14", bi=1, down=True))
+        out.append(dict(st=b2e - 1187.4, en=b2e, user="mark", host="10.0.3.14", bi=0, down=True,
+                        sudo=[(b2e - 1002.1, "/usr/bin/tail -n 20 /var/log/borg/offsite.log"),
+                              (b2e - 951.7, "/usr/bin/systemctl status borg-check.service"),
+                              (b2e - 31.2, "/usr/sbin/reboot")]))
+        out.append(dict(st=b2s + 402.6, en=b2s + 1435.9, user="mark", host="10.0.3.14", bi=0, down=False,
+                        sudo=[(b2s + 466.0, "/usr/bin/systemctl --failed"), (b2s + 702.4, "/usr/bin/df -h /srv/backup")]))
+        out.sort(key=lambda s: s["st"])
+        placed = []
+        for i, s in enumerate(out):
+            r = random.Random(f"{self.host}:adm:{int(s['st'])}")
+            used = {n for a, e, n in placed if a < s["en"] and e > s["st"]}
+            n = 0
+            while n in used:
+                n += 1
+            placed.append((s["st"], s["en"], n))
+            root = s["user"] == "root"
+            s.update(uid=0 if root else 1000, home="/root" if root else "/home/mark", port=r.randint(40000, 60999),
+                     auth="password" if root else "publickey", fp=PHIL_FP, kind="admin", key=("a", int(s["st"])),
+                     tty=f"pts/{n}", cpu=(s["en"] - s["st"]) * r.uniform(0.0004, 0.002))
+            if "sudo" not in s:
+                sudo = []
+                if not root and r.random() < 0.42:
+                    k = r.choice([1, 1, 2, 3])
+                    for ts in sorted(r.uniform(s["st"] + 25, s["en"] - 15) for _ in range(k)):
+                        sudo.append((ts, r.choice(SUDO_CMDS)))
+                s["sudo"] = sudo
+            s["sudo"] = [(ts, c, self.proc(s["bi"], ts, 3)) for ts, c in s["sudo"]]
+            self.sessions.append(s)
+
+    def _gen_sessions(self):
+        self.sessions.sort(key=lambda s: s["st"])
+        for s in self.sessions:
+            s["ref"] = self.proc(s["bi"], s["st"], 8)
+        for i, s in enumerate(self.sessions):
+            start_mgr, stop_mgr = mgr_flags(s, self.sessions)
+            ref = s["ref"]
+            session_lines(s, lambda k, ref=ref: (ref, k), self.add, start_mgr, stop_mgr,
+                          random.Random(f"{self.host}:sl:{int(s['st'])}"))
+        for bi, (bs, be) in enumerate(self.boots):
+            if be is None:
+                continue
+            for s in self.sessions:
+                if s["bi"] == bi and s.get("down"):
+                    down_lines(s, (s["ref"], 0), self.add, be)
+
+    # ------------------------------------------------------------------ pids
+    def _assign(self):
+        self.ptimes, self.pstart, self.pend = [], [], []
+        for bi, (bs, _be) in enumerate(self.boots):
+            ps = sorted(self.procs[bi], key=lambda x: (x[0], x[1]))
+            r = random.Random(f"{self.host}:pids:{bi}")
+            prev, prev_t = 454, bs + 25
+            ts, a, b = [], [], []
+            for t, _seq, inc, ref in ps:
+                dt = max(0.0, t - prev_t)
+                pid = prev + 1 + int(dt * PID_RATE * r.uniform(0.5, 1.5)) + r.randint(0, 2)
+                ref.pid = pid
+                prev, prev_t = pid + inc - 1, t
+                ts.append(t)
+                a.append(pid)
+                b.append(prev)
+            self.ptimes.append(ts)
+            self.pstart.append(a)
+            self.pend.append(b)
+
+        def res(p):
+            if isinstance(p, _Ref):
+                return p.pid
+            if isinstance(p, tuple):
+                return p[0].pid + p[1]
+            return p
+
+        lines = [(t, i, res(p), m, u, k, pr, sk) for t, i, p, m, u, k, pr, sk in self.raw]
+        lines.sort(key=lambda e: e[0])
+        self.lines = lines
+        self.times = [e[0] for e in lines]
+        self.raw = None
+        self.procs = None
+
+    def place(self, t: float) -> int:
+        """PID of an sshd [priv] that started at t: just after the process before it, leaving room for the session's
+        own processes before the next one."""
+        bi = self.boot_index(t)
+        ts = self.ptimes[bi]
+        i = _bisect.bisect_right(ts, t)
+        if i:
+            a, ta = self.pend[bi][i - 1], ts[i - 1]
+        else:
+            a, ta = 454, self.boots[bi][0] + 25
+        if i < len(ts):
+            b, tb = self.pstart[bi][i], ts[i]
+        else:
+            b, tb = a + 400, t + 3600
+        frac = (t - ta) / (tb - ta) if tb > ta else 0.0
+        return a + 1 + int(max(0, b - a - 1 - 90) * min(1.0, max(0.0, frac)))
+
+    def pid_time(self, pid: int) -> float:
+        """When the running boot's pid counter passed pid (for long-lived kernel workers in ps)."""
+        bi = len(self.boots) - 1
+        i = _bisect.bisect_left(self.pstart[bi], pid)
+        if i >= len(self.ptimes[bi]):
+            return time.time() - 60
+        return self.ptimes[bi][i] - (self.pstart[bi][i] - pid) / max(PID_RATE, 0.001)
+
+    # ------------------------------------------------------------------ network counters (running boot)
+    def counters(self, t: float):
+        bs = self.boots[-1][0]
+        el = max(0.0, t - bs)
+        rxb, txb, rxp, txp = el * 2140.0, el * 1530.0, el * 6.3, el * 5.2
+        for st, en, nb in self.xin:
+            if t <= st:
+                continue
+            got = nb if t >= en else nb * (t - st) / max(1.0, en - st)
+            pk = got / 1448.0
+            rxb += got + pk * 66
+            rxp += pk
+            txp += pk / 2
+            txb += pk / 2 * 66
+        for st, en, nb in self.xout:
+            if t <= st:
+                continue
+            got = nb if t >= en else nb * (t - st) / max(1.0, en - st)
+            pk = got / 1448.0
+            txb += got + pk * 66
+            txp += pk
+            rxp += pk / 2.2
+            rxb += pk / 2.2 * 66
+        lo = el * 412.0
+        return int(rxb), int(txb), int(rxp), int(txp), int(lo), int(el * 2.1)
+
+
+def mgr_flags(s, sessions):
+    """Does session s start / stop its user's systemd --user (user@UID.service lingers 10 s after the last session)?"""
+    uid = s["uid"]
+    start = not any(o is not s and o["uid"] == uid and o["st"] <= s["st"] and (o["en"] is None or o["en"] + 10 > s["st"])
+                    for o in sessions)
+    stop = s["en"] is not None and not s.get("down") and not any(
+        o is not s and o["uid"] == uid and o["st"] <= s["en"] + 10 and (o["en"] is None or o["en"] > s["en"])
+        for o in sessions)
+    return start, stop
+
+
+def session_lines(s, P, emit, start_mgr, stop_mgr, r):
+    """journal lines of one ssh login: P(k) = pid of the session's k-th process (0 = sshd [priv], 2 = systemd --user,
+    3 = (sd-pam), 6 = sshd user@tty). Session numbers are '{S}', sudo ttys '{T}' (filled per visitor)."""
+    u, uid, ip, port, st, en = s["user"], s["uid"], s["host"], s["port"], s["st"], s["en"]
+    sk = s["key"]
+    sc, lg = "session-{S}.scope", "systemd-logind.service"
+    if s["auth"] == "password":
+        acc = f"Accepted password for {u} from {ip} port {port} ssh2"
+    else:
+        acc = f"Accepted publickey for {u} from {ip} port {port} ssh2: {s['fp']}"
+    emit(st, "sshd", P(0), acc, "ssh.service")
+    emit(st + 0.011, "sshd", P(0), f"pam_unix(sshd:session): session opened for user {u}(uid={uid}) by (uid=0)", "ssh.service")
+    emit(st + 0.019, "systemd-logind", 388, f"New session {{S}} of user {u}.", lg, 6, sk)
+    m, rd = f"user@{uid}.service", f"user-runtime-dir@{uid}.service"
+    if start_mgr:
+        emit(st + 0.031, "systemd", 1, f"Created slice user-{uid}.slice - User Slice of UID {uid}.", f"user-{uid}.slice")
+        emit(st + 0.034, "systemd", 1, f"Starting {rd} - User Runtime Directory /run/user/{uid}...", rd)
+        emit(st + 0.046, "systemd", 1, f"Finished {rd} - User Runtime Directory /run/user/{uid}.", rd)
+        emit(st + 0.049, "systemd", 1, f"Starting {m} - User Manager for UID {uid}...", m)
+        emit(st + 0.058, "(sd-pam)", P(3), f"pam_unix(systemd-user:session): session opened for user {u}(uid={uid}) by (uid=0)", m)
+        emit(st + 0.071, "systemd", P(2), "Queued start job for default target default.target.", m)
+        emit(st + 0.083, "systemd", P(2), "Created slice app.slice - User Application Slice.", m)
+        emit(st + 0.101, "systemd", P(2), "Reached target default.target - Main User Target.", m)
+        emit(st + 0.102, "systemd", P(2), f"Startup finished in {r.randint(68, 142)}ms.", m)
+        emit(st + 0.104, "systemd", 1, f"Started {m} - User Manager for UID {uid}.", m)
+    emit(st + 0.107, "systemd", 1, f"Started session-{{S}}.scope - Session {{S}} of User {u}.", sc, 6, sk)
+    for item in s.get("sudo") or []:
+        ts, cmd, ref = item
+        emit(ts, "sudo", ref, f"{u:>8} : TTY={{T}} ; PWD={s.get('home', '/home/' + u)} ; USER=root ; COMMAND={cmd}", sc, 5, sk)
+        emit(ts + 0.003, "sudo", ref, f"pam_unix(sudo:session): session opened for user root(uid=0) by {u}(uid={uid})", sc, 6, sk)
+        if not cmd.endswith("reboot"):
+            emit(ts + r.uniform(0.02, 4.0) + (r.uniform(20, 300) if "less" in cmd else 0), "sudo", ref,
+                 "pam_unix(sudo:session): session closed for user root", sc, 6, sk)
+    if en is None or s.get("down") or en == "gone":
+        return
+    emit(en, "sshd", P(0), f"Received disconnect from {ip} port {port}:11: disconnected by user", sc, 6, sk)
+    emit(en + 0.0003, "sshd", P(0), f"Disconnected from user {u} {ip} port {port}", sc, 6, sk)
+    emit(en + 0.004, "sshd", P(0), f"pam_unix(sshd:session): session closed for user {u}", sc, 6, sk)
+    emit(en + 0.009, "systemd", 1, "session-{S}.scope: Deactivated successfully.", sc, 6, sk)
+    if s.get("cpu", 0) >= 1:
+        emit(en + 0.009, "systemd", 1, f"session-{{S}}.scope: Consumed {_cpu_str(s['cpu'])} CPU time.", sc, 6, sk)
+    emit(en + 0.012, "systemd-logind", 388, "Session {S} logged out. Waiting for processes to exit.", lg, 6, sk)
+    emit(en + 0.015, "systemd-logind", 388, "Removed session {S}.", lg, 6, sk)
+    if stop_mgr:
+        t = en + 10.1
+        emit(t, "systemd", 1, f"Stopping {m} - User Manager for UID {uid}...", m)
+        emit(t + 0.002, "systemd", P(2), "Activating special unit exit.target...", m)
+        emit(t + 0.031, "systemd", P(2), "Reached target exit.target - Exit the Session.", m)
+        emit(t + 0.041, "systemd", 1, f"{m}: Deactivated successfully.", m)
+        emit(t + 0.041, "systemd", 1, f"Stopped {m} - User Manager for UID {uid}.", m)
+        emit(t + 0.052, "systemd", 1, f"Stopping {rd} - User Runtime Directory /run/user/{uid}...", rd)
+        emit(t + 0.061, "systemd", 1, f"run-user-{uid}.mount: Deactivated successfully.", f"run-user-{uid}.mount")
+        emit(t + 0.066, "systemd", 1, f"{rd}: Deactivated successfully.", rd)
+        emit(t + 0.066, "systemd", 1, f"Stopped {rd} - User Runtime Directory /run/user/{uid}.", rd)
+        emit(t + 0.078, "systemd", 1, f"Removed slice user-{uid}.slice - User Slice of UID {uid}.", f"user-{uid}.slice")
+
+
+def down_lines(s, P0, emit, be):
+    """A session still open when the box rebooted."""
+    sk, u = s["key"], s["user"]
+    sc = "session-{S}.scope"
+    t = be - 2.3
+    emit(t, "systemd", 1, f"Stopping session-{{S}}.scope - Session {{S}} of User {u}...", sc, 6, sk)
+    emit(t + 0.04, "sshd", P0, f"pam_unix(sshd:session): session closed for user {u}", sc, 6, sk)
+    emit(t + 0.05, "systemd", 1, "session-{S}.scope: Deactivated successfully.", sc, 6, sk)
+    emit(t + 0.05, "systemd", 1, f"Stopped session-{{S}}.scope - Session {{S}} of User {u}.", sc, 6, sk)
+    emit(t + 0.06, "systemd-logind", 388, "Removed session {S}.", "systemd-logind.service", 6, sk)
+
+
+_H_LOCK = _threading.Lock()
+_H_CACHE: dict = {}
+_H_BUSY: list = []
+
+
+def history(host: str, b0: float, now: float | None = None, _force: bool = False) -> History:
+    now = time.time() if now is None else now
+    upto = (int(now // DAY) + 2) * DAY
+    key = (host, int(b0), upto)
+    h = _H_CACHE.get(key)
+    if h is not None:
+        return h
+    old = None if _force else next((x for k, x in list(_H_CACHE.items()) if k[:2] == key[:2] and x.upto > now + 3600), None)
+    if old is not None:
+        if not _H_BUSY:
+            _H_BUSY.append(1)
+
+            def _bg():
+                try:
+                    history(host, b0, now, _force=True)
+                finally:
+                    _H_BUSY.clear()
+            _threading.Thread(target=_bg, daemon=True).start()
+        return old
+    with _H_LOCK:
+        h = _H_CACHE.get(key)
+        if h is None:
+            h = History(host, b0, upto)
+            _H_CACHE.clear()
+            _H_CACHE[key] = h
+    return h
+
+
+def _host_boot(proto):
+    host = getattr(proto, "hostname", None) or CowrieConfig.get("honeypot", "hostname", fallback="svr04")
+    try:
+        b0 = float(proto.boot_time())
+    except Exception:
+        b0 = float(CowrieConfig.getint("honeypot", "boot_epoch", fallback=int(time.time() - 30 * DAY)))
+    return host, b0
+
+
+def _prewarm():
+    try:
+        b0 = CowrieConfig.getint("honeypot", "boot_epoch", fallback=0)
+        if b0 > 0:
+            history(CowrieConfig.get("honeypot", "hostname", fallback="svr04"), b0)
+    except Exception:
+        pass
+
+
+
+
+def init_login_pid(proto) -> None:
+    """Called when a session starts (procdyn.attach): its sshd pids follow the box's pid history."""
+    try:
+        host, b0 = _host_boot(proto)
+        lt = float(getattr(proto, "logintime", 0) or time.time())
+        p = history(host, b0, lt).place(lt) + 6
+        proto.login_pid = p
+        proto.last_pid = p
+    except Exception:
+        pass
+
+
+class _Down(float):
+    """Logout time of a session ended by a reboot (`last` prints 'down')."""
+
+
+class Visit:
+    """The history as one visitor sees it: its own earlier logins + this login added, session numbers filled in."""
+
+    def __init__(self, proto):
+        self.proto = proto
+        host, b0 = _host_boot(proto)
+        now = time.time()
+        self.H = H = history(host, b0, now)
+        self.lt = lt = float(getattr(proto, "logintime", now) or now)
+        try:
+            self.user = str(proto.user.username)
+        except Exception:
+            self.user = "root"
+        self.uid = 0
+        self.home = "/root"
+        try:
+            av = proto.user
+            self.uid = int(getattr(av, "uid", 0))
+            self.home = getattr(av, "home", "/root")
+        except Exception:
+            pass
+        self.ip = str(getattr(proto, "clientIP", None) or getattr(proto, "realClientIP", "127.0.0.1"))
+        self.port = int(getattr(proto, "realClientPort", 40000) or 40000)
+        self.pty = bool(getattr(getattr(proto, "terminal", None), "has_pty", True))
+        lp = int(getattr(proto, "login_pid", 0) or 0) or (H.place(lt) + 6)
+        cur_bi = H.boot_index(lt)
+        real = []
+        try:
+            from cowrie.commands import fmtcmds as _fm
+            real = _fm._real_logins(_NS(protocol=proto), self.user, lt)
+        except Exception:
+            real = []
+        vis = []
+        for i, (st, en, u, _t, ip) in enumerate(sorted(real, key=lambda x: x[0])):
+            if H.boot_index(st) != cur_bi:
+                continue
+            r = random.Random(f"{host}:real:{int(st)}")
+            vis.append(dict(st=st, en=en, user=u, uid=self.uid, home=self.home, host=ip, port=r.randint(40000, 64999),
+                            auth="password", fp="", bi=cur_bi, kind="real", key=("r", i), down=False, sudo=[],
+                            cpu=0.0 if en == "gone" else (en - st) * 0.003, pid=H.place(st)))
+        cur = dict(st=lt - 0.25, en=None, user=self.user, uid=self.uid, home=self.home, host=self.ip, port=self.port,
+                   auth="password", fp="", bi=cur_bi, kind="cur", key=("cur",), down=False, sudo=[], cpu=0.0, pid=lp - 6)
+        vis.append(cur)
+        self.excl = {s["key"] for s in H.sessions if s["kind"] == "admin" and not s.get("down") and s["en"] > lt - 120}
+        sess = [s for s in H.sessions if s["key"] not in self.excl] + vis
+        # pts numbers: lowest free, this login keeps pts/0 (= fmtcmds' former _wtmp)
+        tty = {}
+        placed = []
+        for s in sorted([x for x in sess if x["kind"] != "borg" and x["kind"] != "cur"], key=lambda x: x["st"]):
+            e = _NS_END(s, now)
+            used = {n for a, b, n in placed if a < e and b > s["st"]}
+            if e > lt:
+                used.add(0)
+            n = 0
+            while n in used:
+                n += 1
+            placed.append((s["st"], e, n))
+            tty[s["key"]] = f"pts/{n}"
+        tty[("cur",)] = "pts/0" if self.pty else "notty"
+        num = {}
+        for bi in range(len(H.boots)):
+            k = 0
+            for s in sorted([x for x in sess if x["bi"] == bi], key=lambda x: x["st"]):
+                k += 1
+                num[s["key"]] = k
+        self.num, self.tty, self.sessions = num, tty, sess
+        self.sid = num[("cur",)]
+        self.login_pid = lp
+        self._vis, self._host, self._lines, self._times = vis, host, None, None
+
+    @property
+    def lines(self):
+        if self._lines is None:
+            self._build()
+        return self._lines
+
+    @property
+    def times(self):
+        if self._times is None:
+            self._build()
+        return self._times
+
+    def _build(self):
+        H, num, tty, sess, host, vis = self.H, self.num, self.tty, self.sessions, self._host, self._vis
+        extra = []
+
+        def emit(t, ident, pid, msg, unit=None, prio=6, sk=None):
+            extra.append((t, ident, pid, msg, unit, False, prio, sk))
+
+        for s in vis:
+            a, b = mgr_flags(s, [x for x in sess if x["uid"] == s["uid"]])
+            p0 = s["pid"]
+            session_lines(s, lambda k, p0=p0: p0 + k, emit, a, b, random.Random(f"{host}:vl:{int(s['st'])}"))
+        lines = []
+        for e in H.lines:
+            sk = e[7]
+            if sk is not None:
+                if sk in self.excl:
+                    continue
+                n = str(num.get(sk, 1))
+                msg = e[3].replace("{S}", n)
+                if "{T}" in msg:
+                    msg = msg.replace("{T}", tty.get(sk, "pts/0"))
+                unit = e[4].replace("{S}", n) if e[4] else e[4]
+                e = (e[0], e[1], e[2], msg, unit, e[5], e[6], sk)
+            lines.append(e)
+        for e in extra:
+            sk = e[7]
+            if sk is not None:
+                n = str(num.get(sk, 1))
+                e = (e[0], e[1], e[2], e[3].replace("{S}", n), e[4].replace("{S}", n) if e[4] else e[4], e[5], e[6], sk)
+            lines.append(e)
+        lines.sort(key=lambda x: x[0])
+        self._lines = lines
+        self._times = [x[0] for x in lines]
+
+    def events(self, now: float | None = None):
+        now = time.time() if now is None else now
+        return self.lines[:_bisect.bisect_right(self.times, now)]
+
+    def wtmp(self):
+        """(login, logout|None|'gone'|_Down, user, tty, host, pid) newest first, current login included."""
+        out = []
+        for s in self.sessions:
+            if s["kind"] == "borg":
+                continue
+            if s["kind"] == "cur":
+                out.append((self.lt, None, s["user"], self.tty[s["key"]], s["host"], self.login_pid))
+                continue
+            if s.get("down"):
+                en = _Down(self.H.boots[s["bi"]][1])
+            else:
+                en = s["en"]
+            pid = (s["ref"].pid if "ref" in s else s.get("pid", 0)) + 6
+            out.append((s["st"], en, s["user"], self.tty.get(s["key"], "pts/0"), s["host"], pid))
+        out.sort(key=lambda x: -x[0])
+        return out
+
+    def runs(self, svc: str, now: float | None = None):
+        now = time.time() if now is None else now
+        return [r for r in self.H.runs.get(svc, []) if r[0] <= now]
+
+
+def _NS_END(s, now):
+    en = s["en"]
+    if en is None:
+        return now + 3600
+    if en == "gone":
+        return now
+    return en
+
+
+def visit(proto) -> Visit:
+    """Per-session cache (rebuilt when the shared history rolls over to a new day)."""
+    v = proto.__dict__.get("_hh_visit")
+    host, b0 = _host_boot(proto)
+    if v is None or v.H is not history(host, b0):
+        v = Visit(proto)
+        proto.__dict__["_hh_visit"] = v
+    return v
+
+
+def session_number(proto) -> int:
+    try:
+        return visit(proto).sid
+    except Exception:
+        return 10 + int(getattr(proto, "sessionno", 0) or 0) % 900
+
+
+def net_counters(proto, now: float | None = None):
+    host, b0 = _host_boot(proto)
+    now = time.time() if now is None else now
+    return history(host, b0, now).counters(now)
+
+
+def proc_net_dev(proto) -> bytes:
+    rx, tx, rxp, txp, lo, lop = net_counters(proto)
+    row = "%6s:%8d %7d %4d %4d %4d %5d %10d %9d %8d %7d %4d %4d %4d %5d %7d %10d\n"
+    return ("Inter-|   Receive                                                |  Transmit\n"
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+            + row % ("lo", lo, lop, 0, 0, 0, 0, 0, 0, lo, lop, 0, 0, 0, 0, 0, 0)
+            + row % ("eth0", rx, rxp, 0, 0, 0, 0, 0, 0, tx, txp, 0, 0, 0, 0, 0, 0)).encode()
+
+
+def rsyncd_log(proto, now: float | None = None):
+    """/var/log/rsyncd.log as of now: (bytes, mtime). Every night www01 pushed since rsyncd was set up; pids of the
+    nights in the journal's boots come from the pid history."""
+    host, b0 = _host_boot(proto)
+    now = time.time() if now is None else now
+    H = history(host, b0, now)
+    out = []
+    last = 0.0
+    known = {int(st // DAY): (st, en, ref, sent, recv, tot) for st, en, ref, sent, recv, tot in H.rsync}
+    first_boot = H.boots[0][0]
+    d0 = int(calendar.timegm((*RSYNC_SINCE, 0, 0, 0)) // DAY)
+
+    def ts(t):
+        return time.strftime("%Y/%m/%d %H:%M:%S", time.gmtime(t))
+
+    starts = [(bs + 11.3, 410) for bs, _be in H.boots]
+    for day in range(d0, int(now // DAY) + 1):
+        for bt, bp in starts:
+            if day * DAY <= bt < (day + 1) * DAY and bt <= now:
+                out.append(f"{ts(bt)} [{bp}] rsyncd version 3.2.7 starting, listening on port 873\n")
+                last = max(last, bt)
+        if day in known:
+            st, en, ref, sent, recv, tot = known[day]
+            pid = ref.pid
+        else:
+            st, du, sent, recv = _rsync_night(host, day)
+            en = st + du
+            if st >= first_boot:
+                continue  # the box was down at 02:07 that night
+            pid = 2000 + (day * 7919 + 104729) % 61000
+            tot = _rsync_total(host, day)
+        if st > now:
+            continue
+        p = f"[{pid}]"
+        out.append(f"{ts(st)} {p} connect from www01 (10.40.7.12)\n"
+                   f"{ts(st)} {p} rsync allowed access on module www01-static from www01 (10.40.7.12)\n"
+                   f"{ts(st)} {p} rsync to www01-static/ from www01@www01 (10.40.7.12)\n"
+                   f"{ts(st)} {p} receiving file list\n")
+        last = st
+        if en <= now:
+            out.append(f"{ts(en)} {p} sent {sent} bytes  received {recv} bytes  total size {tot}\n")
+            last = en
+    return "".join(out).encode(), last
+
+
+def btmp_records(proto, now: float | None = None):
+    """Failed logins since the monthly btmp rotation (logrotate, 1st of the month 00:00): (t, user, ip)."""
+    host, b0 = _host_boot(proto)
+    now = time.time() if now is None else now
+    H = history(host, b0, now)
+    g = time.gmtime(now)
+    since = calendar.timegm((g.tm_year, g.tm_mon, 1, 0, 0, 0))
+    return sorted(f for f in H.fails if since <= f[0] <= now), since
+
+
 class Base(HoneyPotCommand):
     """Common plumbing: error-safe start(), option parsing, filesystem and host helpers."""
 
@@ -723,7 +1692,8 @@ class Base(HoneyPotCommand):
         return _uuid.UUID(hex=_md5(f"boot-id:{self.host}:{int(self.boot)}"), version=4).hex
 
     def session_id(self) -> int:
-        return 10 + int(getattr(self.protocol, "sessionno", 0) or 0) % 900
+        """logind session number of this login (= loginctl, the journal's "New session N", /proc/self/sessionid)."""
+        return session_number(self.protocol)
 
     def procs(self) -> list:
         try:
@@ -878,28 +1848,24 @@ class Base(HoneyPotCommand):
         return self.ipaddr().rsplit(".", 1)[0] + ".255"
 
     def mac(self) -> str:
-        try:
-            from cowrie.commands import ifconfig as ifc
-            return ifc.HWaddr
-        except Exception:
-            return "02:" + _md5("mac" + self.host)[:10]
+        """Stable across restarts (stock ifconfig.HWaddr was random per process, sometimes a multicast address):
+        an OCI/KVM-style locally administered 02:00:17:xx:xx:xx."""
+        h = _md5("mac" + self.host)
+        return f"02:00:17:{h[0:2]}:{h[2:4]}:{h[4:6]}"
 
     def ll6(self) -> str:
-        try:
-            from cowrie.commands import ifconfig as ifc
-            return ifc.inet6.split("/")[0]
-        except Exception:
-            return "fe80::" + _md5("ll6" + self.host)[:4]
+        """EUI-64 link-local address of mac()."""
+        b = [int(x, 16) for x in self.mac().split(":")]
+        b[0] ^= 2
+        w = [b[0] << 8 | b[1], b[2] << 8 | 0xff, 0xfe << 8 | b[3], b[4] << 8 | b[5]]
+        import ipaddress
+        return str(ipaddress.IPv6Address(int("fe80" + "0" * 12 + "".join(f"{x:04x}" for x in w), 16)))
 
     def counters(self):
-        """(rx_bytes, tx_bytes, rx_pkts, tx_pkts, lo_bytes, lo_pkts) from the same model as ifconfig.py."""
+        """(rx_bytes, tx_bytes, rx_pkts, tx_pkts, lo_bytes, lo_pkts): the backup traffic of the event history
+        (= /proc/net/dev)."""
         try:
-            from cowrie.commands import ifconfig as ifc
-            dt = max(0.0, time.time() - self.protocol.logintime)
-            rx = ifc.base_rx_bytes + int(dt * ifc.rx_rate)
-            tx = ifc.base_tx_bytes + int(dt * ifc.tx_rate)
-            lo = ifc.base_lo_bytes + int(dt * ifc.lo_rate)
-            return rx, tx, int(rx / ifc.avg_packet_size), int(tx / ifc.avg_packet_size), lo, int(lo / ifc.avg_packet_size)
+            return net_counters(self.protocol)
         except Exception:
             return 98765432, 23456789, 91234, 40123, 41234567, 52345
 
@@ -946,87 +1912,15 @@ class Base(HoneyPotCommand):
         return self.boot + u.get("at", 8) + (int(_md5(u["name"])[:4], 16) % 3) * 0.0
 
     def journal(self, since: float | None = None):
-        """Deterministic fake journal: boot, hourly cron, timer jobs, this ssh login. Sorted by time."""
-        now = time.time()
-        host = self.host
-        krel, kver = self.kernel()
-        ev = []
-
-        def add(t, ident, pid, msg, unit=None, kern=False):
-            ev.append(dict(t=t, ident=ident, pid=pid, msg=msg, unit=unit, kern=kern))
-
-        b = self.boot
-        rootuuid = self.disk_uuid("sda1")
-        add(b + 0.0, "kernel", 0, f"Linux version {krel} (debian-kernel@lists.debian.org) (gcc-12 (Debian 12.2.0-14) 12.2.0, "
-                                  f"GNU ld (GNU Binutils for Debian) 2.40) {kver}", kern=True)
-        add(b + 0.0, "kernel", 0, f"Command line: BOOT_IMAGE=/boot/vmlinuz-{krel} root=UUID={rootuuid} ro console=tty0 "
-                                  "console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0", kern=True)
-        add(b + 0.0, "kernel", 0, "DMI: QEMU Standard PC (Q35 + ICH9, 2009), BIOS 1.16.2-debian-1.16.2-1 04/01/2014", kern=True)
-        add(b + 0.0, "kernel", 0, "Hypervisor detected: KVM", kern=True)
-        add(b + 0.9, "kernel", 0, "scsi 2:0:0:0: Direct-Access     QEMU     QEMU HARDDISK    2.5+ PQ: 0 ANSI: 5", kern=True)
-        add(b + 0.9, "kernel", 0, "sd 2:0:0:0: [sda] 104857600 512-byte logical blocks: (53.7 GB/50.0 GiB)", kern=True)
-        add(b + 0.9, "kernel", 0, "sd 2:0:0:1: [sdb] 3907029168 512-byte logical blocks: (2.00 TB/1.82 TiB)", kern=True)
-        add(b + 1.0, "kernel", 0, " sda: sda1 sda14 sda15", kern=True)
-        add(b + 1.0, "kernel", 0, " sdb: sdb1", kern=True)
-        add(b + 2.6, "kernel", 0, "EXT4-fs (sda1): mounted filesystem with ordered data mode. Quota mode: none.", kern=True)
-        add(b + 3.1, "systemd", 1, f"systemd {SYSTEMD_VERSION} running in system mode (+PAM +AUDIT +SELINUX +APPARMOR +IMA "
-                                   "+SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN "
-                                   "+IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 "
-                                   "+LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified)")
-        add(b + 3.1, "systemd", 1, "Detected virtualization kvm.")
-        add(b + 3.1, "systemd", 1, "Detected architecture x86-64.")
-        add(b + 3.2, "systemd", 1, f"Hostname set to <{host}>.")
-        add(b + 3.9, "systemd", 1, "Queued start job for default target multi-user.target.")
-        add(b + 4.2, "systemd-journald", 187, "Journal started", "systemd-journald.service")
-        add(b + 5.3, "kernel", 0, "EXT4-fs (sdb1): mounted filesystem with ordered data mode. Quota mode: none.", kern=True)
-        add(b + 5.4, "systemd", 1, "Mounted srv-backup.mount - /srv/backup.", "srv-backup.mount")
-        for u in UNITS:
-            if u["kind"] == "service" and u.get("pid") and not u.get("dynamic"):
-                add(b + u["at"], "systemd", 1, f"Started {u['name']} - {u['desc']}.", u["name"])
-        add(b + 10.4, "sshd", 397, "Server listening on 0.0.0.0 port 22.", "ssh.service")
-        add(b + 10.4, "sshd", 397, "Server listening on :: port 22.", "ssh.service")
-        add(b + 12.8, "systemd", 1, "Reached target multi-user.target - Multi-User System.")
-        add(b + 14.0, "systemd-timesyncd", 365, f"Initial clock synchronization to {gm(b + 14, '%a %Y-%m-%d %H:%M:%S')} UTC.",
-            "systemd-timesyncd.service")
-        # hourly cron (Debian cron.hourly at :17), last 60 h
-        t0 = max(b + 60, now - 60 * 3600)
-        for t in schedule_times([(None, h, 17, 1) for h in range(24)], t0, now):
-            pid = 20000 + (int(t) // 3600 % 9000) * 3
-            add(t, "CRON", pid, "pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)", "cron.service")
-            add(t, "CRON", pid, "(root) CMD (cd / && run-parts --report /etc/cron.hourly)", "cron.service")
-            add(t + 0.02, "CRON", pid, "pam_unix(cron:session): session closed for user root", "cron.service")
-        # timer driven jobs, last 7 days
-        for u in UNITS:
-            if u["kind"] == "timer":
-                svc = next((x for x in UNITS if x["name"] == u["svc"]), None)
-                if not svc:
-                    continue
-                for t in schedule_times(u["sched"], max(b + 120, now - 7 * 86400), now):
-                    d = svc["desc"]
-                    n = svc["name"]
-                    run = svc.get("run_secs", 3)
-                    add(t, "systemd", 1, f"Starting {n} - {d}...", n)
-                    add(t + run, "systemd", 1, f"{n}: Deactivated successfully.", n)
-                    add(t + run, "systemd", 1, f"Finished {n} - {d}.", n)
-                    if svc.get("cpu_ran") and run > 60:
-                        add(t + run, "systemd", 1, f"{n}: Consumed {svc['cpu_ran']} CPU time.", n)
-        # this login
-        ip, port = self.client()
-        lt = getattr(self.protocol, "logintime", now)
-        p1, p2 = self.sshd_pids()
-        sid = self.session_id()
-        add(lt - 0.2, "sshd", p1, f"Accepted password for {self.username} from {ip} port {port} ssh2", "ssh.service")
-        add(lt - 0.2, "sshd", p1, f"pam_unix(sshd:session): session opened for user {self.username}(uid={self.uid}) by (uid=0)",
-            "ssh.service")
-        add(lt - 0.1, "systemd-logind", 388, f"New session {sid} of user {self.username}.", "systemd-logind.service")
-        add(lt - 0.1, "systemd", 1, f"Started session-{sid}.scope - Session {sid} of User {self.username}.")
-        ev = [e for e in ev if e["t"] <= now and (since is None or e["t"] >= since)]
-        ev.sort(key=lambda e: e["t"])
+        """The journal as this visitor sees it (tuples, see J_*), oldest first, up to now."""
+        ev = visit(self.protocol).events()
+        if since is not None:
+            ev = [e for e in ev if e[J_T] >= since]
         return ev
 
     def jline(self, e) -> str:
-        who = e["ident"] if not e["pid"] or e["kern"] else f"{e['ident']}[{e['pid']}]"
-        return f"{gm(e['t'], '%b %d %H:%M:%S')} {self.host} {who}: {e['msg']}"
+        who = e[J_ID] if (not e[J_PID] or e[J_KERN]) else f"{e[J_ID]}[{e[J_PID]}]"
+        return f"{gm(e[J_T], '%b %d %H:%M:%S')} {self.host} {who}: {e[J_MSG]}"
 
 
 # =====================================================================================================
@@ -1085,18 +1979,25 @@ class SystemUnits(Base):
     def timer_of(self, u):
         return next((x for x in self.units() if x["name"] == u.get("ran_by")), None)
 
+    def last_rec(self, u):
+        """(start, end, pidref, boot, cpu_s) of the last finished run of a timer-driven oneshot in this boot."""
+        now = time.time()
+        rs = [r for r in visit(self.protocol).runs(u["name"], now) if r[1] <= now and r[0] >= self.boot]
+        return rs[-1] if rs else None
+
     def last_run(self, u):
         """Epoch a timer-driven oneshot last finished, or None."""
-        tm = self.timer_of(u)
-        if not tm:
-            return None
+        r = self.last_rec(u)
+        return r[1] if r else None
+
+    def last_trigger(self, tm):
         now = time.time()
-        ts = schedule_times(tm["sched"], max(self.boot + 120, now - 8 * 86400), now - u.get("run_secs", 3))
-        return (ts[-1] + u.get("run_secs", 3)) if ts else None
+        rs = [r for r in visit(self.protocol).runs(tm.get("svc", ""), now) if r[0] >= self.boot]
+        return rs[-1][0] if rs else None
 
     def next_run(self, tm):
         now = time.time()
-        ts = schedule_times(tm["sched"], now, now + 8 * 86400)
+        ts = timer_fires(self.host, tm, now, now + 9 * 86400, self.boot)
         return ts[0] if ts else None
 
     def bullet(self, active: str) -> str:
@@ -1306,10 +2207,12 @@ class Command_systemctl(SystemUnits):
     def v_list_timers(self, args):
         now = time.time()
         tms = [u for u in self.units() if u["kind"] == "timer"]
+        pats = [a if "." in a or any(c in a for c in "*?[") else a + ".timer" for a in args if not a.startswith("-")]
+        if pats:
+            tms = [u for u in tms if any(fnmatch.fnmatchcase(u["name"], x) for x in pats)]
         items = []
         for t in tms:
-            ts = schedule_times(t["sched"], max(self.boot + 120, now - 8 * 86400), now)
-            items.append((self.next_run(t) or 0, t, ts[-1] if ts else None))
+            items.append((self.next_run(t) or 0, t, self.last_trigger(t)))
         rows = [["NEXT", "LEFT", "LAST", "PASSED", "UNIT", "ACTIVATES"]]
         for nx, t, lt in sorted(items, key=lambda x: x[0]):
             rows.append([gm(nx, WK) + " UTC", rel_time(nx - now) + " left", (gm(lt, WK) + " UTC") if lt else "n/a",
@@ -1539,10 +2442,11 @@ class Command_systemctl(SystemUnits):
                     w("Main PID:", f"{200 + h % 120} (code=exited, status=0/SUCCESS)")
                     w("CPU:", f"{5 + h % 40}ms")
                 elif ran:
-                    p = 400000 + h % 600000
+                    rec = self.last_rec(u)
+                    p = rec[2].pid if rec else 400000 + h % 600000
                     w("Process:", f"{p} ExecStart={u.get('exec_start') or '/bin/true'} (code=exited, status=0/SUCCESS)")
                     w("Main PID:", f"{p} (code=exited, status=0/SUCCESS)")
-                    w("CPU:", u.get("cpu_ran", "20ms"))
+                    w("CPU:", _cpu_str(rec[4]) if rec else u.get("cpu_ran", "20ms"))
         elif u["kind"] == "mount":
             w("Where:", "/" if u["name"] == "-.mount" else "/" + u["name"][:-6].replace("-", "/"))
             w("What:", u.get("what", "tmpfs"))
@@ -1550,10 +2454,10 @@ class Command_systemctl(SystemUnits):
             w("Triggers:", f"{self.bullet('active')} {u['name'][:-7]}.service")
         self.write("\n".join(L) + "\n")
         if u["kind"] in ("service", "timer", "socket", "mount"):
-            if not self.is_root:
+            if not self.can_read_journal:
                 self.write("\nWarning: some journal files were not opened due to insufficient permissions.\n")
             else:
-                ev = [e for e in self.journal() if e["unit"] == u["name"]][-self.o["lines"]:]
+                ev = [e for e in self.journal() if e[J_UNIT] == u["name"]][-self.o["lines"]:]
                 if ev:
                     self.write("\n" + "\n".join(self.jline(e) for e in ev) + "\n")
 
@@ -1732,23 +2636,233 @@ class Command_timedatectl(SystemUnits):
 
 class Command_journalctl(SystemUnits):
     cmd_name = "journalctl"
+    PRIOS = {"emerg": 0, "alert": 1, "crit": 2, "err": 3, "warning": 4, "notice": 5, "info": 6, "debug": 7}
+    COMM = {"CRON": "cron", "systemd-journald": "systemd-journal", "systemd-timesyncd": "systemd-timesyn"}
+    EXE = {"sshd": "/usr/sbin/sshd", "CRON": "/usr/sbin/cron", "cron": "/usr/sbin/cron", "sudo": "/usr/bin/sudo",
+           "systemd-logind": "/usr/lib/systemd/systemd-logind", "systemd": "/usr/lib/systemd/systemd",
+           "(sd-pam)": "/usr/lib/systemd/systemd", "systemd-journald": "/usr/lib/systemd/systemd-journald",
+           "systemd-timesyncd": "/usr/lib/systemd/systemd-timesyncd"}
+    UNITS_S = ("s", "sec", "second", "seconds", "m", "min", "minute", "minutes", "h", "hr", "hour", "hours", "d", "day",
+               "days", "w", "week", "weeks", "M", "month", "months", "y", "year", "years", "ms", "msec", "us", "usec")
 
+    # ---- time parsing (systemd.time(7)) -------------------------------------------------------------
+    def _span(self, s: str):
+        tot, pos = 0.0, 0
+        s = s.strip()
+        if not s:
+            return None
+        for m in re.finditer(r"\s*(\d+(?:\.\d+)?)\s*([A-Za-z]*)", s):
+            if m.start() != pos:
+                return None
+            pos = m.end()
+            n, u = float(m.group(1)), m.group(2) or "s"
+            if u in ("ms", "msec"):
+                mul = 0.001
+            elif u in ("us", "usec"):
+                mul = 1e-6
+            elif u == "M" or u.startswith("month"):
+                mul = 2629800
+            elif u.lower() in ("s", "sec", "second", "seconds"):
+                mul = 1
+            elif u.lower() in ("m", "min", "minute", "minutes"):
+                mul = 60
+            elif u.lower() in ("h", "hr", "hour", "hours"):
+                mul = 3600
+            elif u.lower() in ("d", "day", "days"):
+                mul = 86400
+            elif u.lower() in ("w", "week", "weeks"):
+                mul = 604800
+            elif u.lower() in ("y", "year", "years"):
+                mul = 31557600
+            else:
+                return None
+            tot += n * mul
+        return tot if pos == len(s) else None
+
+    def tparse(self, v: str):
+        now = time.time()
+        s = v.strip()
+        today = now - now % 86400
+        low = s.lower()
+        if low == "now":
+            return now
+        if low == "today":
+            return today
+        if low == "yesterday":
+            return today - 86400
+        if low == "tomorrow":
+            return today + 86400
+        if s.startswith("@"):
+            try:
+                return float(s[1:])
+            except ValueError:
+                return None
+        if s[:1] in "+-":
+            sp = self._span(s[1:])
+            return None if sp is None else (now + sp if s[0] == "+" else now - sp)
+        m = re.match(r"^(.*\S)\s+(ago|left)$", s)
+        if m:
+            sp = self._span(m.group(1))
+            return None if sp is None else (now - sp if m.group(2) == "ago" else now + sp)
+        s2 = re.sub(r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\s+", "", s, flags=re.I)
+        s2 = re.sub(r"\s+(UTC|GMT|Z)$", "", s2)
+        m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?$", s2)
+        if m:
+            y, mo, d, hh, mi, ss = (int(x) if x else 0 for x in m.groups())
+            try:
+                return float(calendar.timegm((y, mo, d, hh, mi, ss, 0, 0, 0))) if 1 <= mo <= 12 and 1 <= d <= 31 and hh < 24 and mi < 60 and ss < 61 else None
+            except Exception:
+                return None
+        m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", s2)
+        if m:
+            hh, mi, ss = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+            if hh < 24 and mi < 60 and ss < 61:
+                return today + hh * 3600 + mi * 60 + ss
+        return None
+
+    # ---- fields ---------------------------------------------------------------------------------------
+    def field(self, e, name, boots_, host):
+        ident, pid, unit = e[J_ID], e[J_PID], e[J_UNIT]
+        if name == "MESSAGE":
+            return e[J_MSG]
+        if name == "SYSLOG_IDENTIFIER":
+            return ident
+        if name == "_COMM":
+            return None if e[J_KERN] else self.COMM.get(ident, ident)
+        if name == "_EXE":
+            return None if e[J_KERN] else self.EXE.get(ident)
+        if name == "_PID":
+            return None if e[J_KERN] else str(pid)
+        if name == "PRIORITY":
+            return str(e[J_PRIO])
+        if name == "_SYSTEMD_UNIT":
+            return None if e[J_KERN] else ("init.scope" if pid == 1 else unit)
+        if name == "UNIT":
+            return unit if pid == 1 else None
+        if name == "_TRANSPORT":
+            return "kernel" if e[J_KERN] else ("syslog" if ident in ("sshd", "CRON", "sudo", "cron", "(sd-pam)") else "journal")
+        if name == "_HOSTNAME":
+            return host
+        if name == "_BOOT_ID":
+            return self.bid(boots_[self.bidx(e[J_T], boots_)][0])
+        if name == "_UID":
+            if e[J_KERN]:
+                return None
+            if unit and unit.startswith("user@") and pid != 1:
+                return unit[5:].split(".")[0]
+            return "0"
+        if name == "_SYSTEMD_USER_UNIT":
+            return "init.scope" if unit and unit.startswith("user@") and pid != 1 else None
+        return None
+
+    def bid(self, bs) -> str:
+        return _uuid.UUID(hex=_md5(f"boot-id:{self.host}:{int(bs)}"), version=4).hex
+
+    @staticmethod
+    def bidx(t, boots_):
+        i = 0
+        for k, (bs, _be) in enumerate(boots_):
+            if t >= bs - 0.5:
+                i = k
+        return i
+
+    # ---- output ----------------------------------------------------------------------------------------
+    def fmt(self, e, outfmt, nohost, boots_):
+        t = e[J_T]
+        who = e[J_ID] if (e[J_KERN] or not e[J_PID]) else f"{e[J_ID]}[{e[J_PID]}]"
+        h = "" if nohost else self.host + " "
+        if outfmt in ("short", "short-full", "short-iso", "short-iso-precise", "short-precise", "short-unix",
+                      "short-monotonic", "with-unit"):
+            if outfmt == "short-full":
+                ts = gm(t, "%a %Y-%m-%d %H:%M:%S UTC")
+            elif outfmt == "short-iso":
+                ts = gm(t, "%Y-%m-%dT%H:%M:%S+00:00")
+            elif outfmt == "short-iso-precise":
+                ts = gm(t, "%Y-%m-%dT%H:%M:%S") + f".{int((t % 1) * 1e6):06d}+00:00"
+            elif outfmt == "short-precise":
+                ts = gm(t, "%b %d %H:%M:%S") + f".{int((t % 1) * 1e6):06d}"
+            elif outfmt == "short-unix":
+                ts = f"{t:.6f}"
+            elif outfmt == "short-monotonic":
+                ts = f"[{t - boots_[self.bidx(t, boots_)][0]:12.6f}]"
+            else:
+                ts = gm(t, "%b %d %H:%M:%S")
+            return f"{ts} {h}{who}: {e[J_MSG]}"
+        if outfmt == "cat":
+            return e[J_MSG]
+        names = ["_BOOT_ID", "PRIORITY", "SYSLOG_IDENTIFIER", "_TRANSPORT", "_PID", "_UID", "_COMM", "_EXE",
+                 "_SYSTEMD_UNIT", "UNIT", "_HOSTNAME", "MESSAGE"]
+        d = {"__REALTIME_TIMESTAMP": str(int(t * 1e6)),
+             "__MONOTONIC_TIMESTAMP": str(int((t - boots_[self.bidx(t, boots_)][0]) * 1e6))}
+        for n in names:
+            v = self.field(e, n, boots_, self.host)
+            if v is not None:
+                d[n] = v
+        if outfmt == "verbose":
+            out = [gm(t, "%a %Y-%m-%d %H:%M:%S") + f".{int((t % 1) * 1e6):06d} UTC [s={_md5('c' + str(t))[:32]};"
+                   f"i={int(t) % 0xfffff:x};b={d['_BOOT_ID']};m={int(d['__MONOTONIC_TIMESTAMP']):x};"
+                   f"t={int(t * 1e6):x};x={_md5('x' + str(t))[:16]}]"]
+            out += [f"    {k}={v}" for k, v in d.items() if not k.startswith("__")]
+            return "\n".join(out)
+        import json as _json
+        if outfmt == "json-pretty":
+            return _json.dumps(d, indent=8).replace("\n}", "\n}")
+        return _json.dumps(d, separators=(",", ":"))
+
+    # ---- main --------------------------------------------------------------------------------------------
     def run(self):
-        o = self.parse("u:n:rfbkqp:o:t:g:xemS:U:aF", ["unit=", "lines=", "reverse", "follow", "boot", "dmesg", "quiet",
-                                                      "priority=", "output=", "identifier=", "grep=", "no-pager", "since=",
-                                                      "until=", "disk-usage", "list-boots", "utc", "no-hostname", "system",
-                                                      "user", "full", "catalog", "pager-end", "version", "verify",
-                                                      "vacuum-size=", "vacuum-time=", "flush", "rotate", "all", "merge",
-                                                      "no-tail", "boot=", "output-fields=", "case-sensitive="])
+        args, raw = [], list(self.args)
+        i = 0
+        while i < len(raw):
+            a = raw[i]
+            nxt = raw[i + 1] if i + 1 < len(raw) else None
+            if a in ("-b", "--boot"):
+                if nxt is not None and re.match(r"^(-?\d+|[0-9a-fA-F]{32}([+-]\d+)?|all)$", nxt):
+                    args.append("--boot=" + nxt)
+                    i += 2
+                    continue
+                args.append("--boot=0")
+            elif a in ("-n", "--lines"):
+                if nxt is not None and re.match(r"^(\+?\d+|all)$", nxt):
+                    args += ["--lines=" + nxt]
+                    i += 2
+                    continue
+                args.append("--lines=10")
+            elif re.match(r"^-[a-zA-Z]*b$", a) and len(a) > 2 and a[1] != "-":
+                args.append(a[:-1])
+                if nxt is not None and re.match(r"^(-?\d+|[0-9a-fA-F]{32}|all)$", nxt):
+                    args.append("--boot=" + nxt)
+                    i += 2
+                    continue
+                args.append("--boot=0")
+            else:
+                args.append(a)
+            i += 1
+        o = self.parse("u:n:rfkqp:o:t:T:g:xeS:U:almNF:D:M:", [
+            "unit=", "user-unit=", "lines=", "reverse", "follow", "dmesg", "quiet", "priority=", "output=",
+            "identifier=", "exclude-identifier=", "grep=", "no-pager", "since=", "until=", "disk-usage", "list-boots",
+            "utc", "no-hostname", "system", "user", "full", "catalog", "pager-end", "version", "verify", "vacuum-size=",
+            "vacuum-time=", "vacuum-files=", "flush", "rotate", "all", "merge", "no-tail", "boot=", "output-fields=",
+            "case-sensitive=", "fields", "field=", "directory=", "machine=", "header", "sync", "relinquish-var",
+            "smart-relinquish-var", "show-cursor", "cursor=", "after-cursor=", "facility=", "list-catalog",
+            "update-catalog", "help"], args=args)
         if o is None:
             return
         opts, rest = o
-        units, n, rev, kern, quiet, ident, grep, outfmt, follow = [], None, False, False, False, None, None, "short", False
+        units, uunits, n, rev, kern, quiet, idents, xidents = [], [], None, False, False, False, [], []
+        grep, outfmt, follow, since, until, boot, prio = None, "short", False, None, None, None, None
+        nohost, user_j, pager_end, case = False, False, False, None
         for k, v in opts:
             if k in ("-u", "--unit"):
                 units.append(v)
+            elif k == "--user-unit":
+                uunits.append(v)
             elif k in ("-n", "--lines"):
-                n = int(v) if v.isdigit() else 10
+                n = -1 if v == "all" else (int(v.lstrip("+")) if v.lstrip("+").isdigit() else None)
+                if n is None:
+                    self.errorWrite(f'Failed to parse lines \'{v}\'\n')
+                    self.exit_code = 1
+                    return
             elif k in ("-r", "--reverse"):
                 rev = True
             elif k in ("-k", "--dmesg"):
@@ -1756,32 +2870,111 @@ class Command_journalctl(SystemUnits):
             elif k in ("-q", "--quiet"):
                 quiet = True
             elif k in ("-t", "--identifier"):
-                ident = v
+                idents.append(v)
+            elif k in ("-T", "--exclude-identifier"):
+                xidents.append(v)
             elif k in ("-g", "--grep"):
                 grep = v
+            elif k == "--case-sensitive":
+                case = v not in ("no", "false", "0")
             elif k in ("-o", "--output"):
-                outfmt = v
+                if v not in ("short", "short-full", "short-iso", "short-iso-precise", "short-precise", "short-unix",
+                             "short-monotonic", "cat", "json", "json-pretty", "json-sse", "json-seq", "verbose", "export",
+                             "with-unit"):
+                    self.errorWrite(f'Failed to parse output format "{v}".\n')
+                    self.exit_code = 1
+                    return
+                outfmt = {"json-sse": "json", "json-seq": "json", "export": "verbose"}.get(v, v)
             elif k in ("-f", "--follow"):
                 follow = True
+            elif k in ("-S", "--since", "-U", "--until"):
+                t = self.tparse(v)
+                if t is None:
+                    self.errorWrite(f"Failed to parse timestamp: {v}\n")
+                    self.exit_code = 1
+                    return
+                if k in ("-S", "--since"):
+                    since = t
+                else:
+                    until = t
+            elif k == "--boot":
+                boot = v
+            elif k in ("-p", "--priority"):
+                lo_hi = v.split("..")
+                try:
+                    vals = [int(x) if x.isdigit() else self.PRIOS[x] for x in lo_hi]
+                except KeyError:
+                    self.errorWrite(f"Unknown log level {v}\n")
+                    self.exit_code = 1
+                    return
+                prio = (min(vals), max(vals)) if len(vals) == 2 else (0, vals[0])
+            elif k == "--no-hostname":
+                nohost = True
+            elif k == "--user":
+                user_j = True
+            elif k in ("-e", "--pager-end"):
+                pager_end = True
+            elif k == "--help":
+                self.write(f"journalctl [OPTIONS...] [MATCHES...]\n\nQuery the journal.\n")
+                return
             elif k == "--version":
                 return Command_systemctl.version(self)
             elif k == "--disk-usage":
-                self.write("Archived and active journals take up 32.0M in the file system.\n")
+                tot = 0
+                d = f"/var/log/journal/{self.machine_id()}"
+                try:
+                    for nd in self.fs.get_path(d):
+                        tot += int(nd[F.A_SIZE] or 0)
+                except Exception:
+                    tot = 0
+                if not self.can_read_journal:
+                    tot = sum(int(nd[F.A_SIZE] or 0) for nd in (self.fs.get_path(d) if self.fs.exists(d) else [])
+                              if nd[F.A_NAME].startswith(f"user-{self.uid}"))
+                self.write(f"Archived and active journals take up {(tot or 33554432) / 1048576:.1f}M in the file system.\n")
                 return
             elif k == "--list-boots":
                 if not self.can_read_journal:
                     self.errorWrite("No journal files were opened due to insufficient permissions.\n")
                     self.exit_code = 1
                     return
-                self.write("IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY                 \n"
-                           f"  0 {self.boot_id()} {gm(self.boot, WK)} UTC {gm(time.time(), WK)} UTC\n")
+                v = visit(self.protocol)
+                ev = v.events()
+                bl = v.H.boots
+                rows = ["IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY                 "]
+                for bi, (bs, be) in enumerate(bl):
+                    last = be if be is not None else (ev[-1][J_T] if ev else time.time())
+                    if be is not None:
+                        last = max([e[J_T] for e in ev[_bisect.bisect_left(v.times, be - 30):_bisect.bisect_right(v.times, be + 1)]] or [be])
+                    rows.append(f"{bi - len(bl) + 1:3d} {self.bid(bs)} {gm(bs, WK)} UTC {gm(last, WK)} UTC")
+                self.write("\n".join(rows) + "\n")
                 return
-            elif k in ("--vacuum-size", "--vacuum-time", "--flush", "--rotate", "--verify"):
+            elif k in ("--vacuum-size", "--vacuum-time", "--vacuum-files", "--flush", "--rotate", "--verify", "--sync",
+                       "--relinquish-var", "--smart-relinquish-var", "--update-catalog"):
                 if not self.is_root:
-                    self.errorWrite("Failed to " + k.lstrip("-") + ": Operation not permitted\n")
+                    if k == "--verify":
+                        self.errorWrite("No journal files were opened due to insufficient permissions.\n")
+                    else:
+                        self.errorWrite("Failed to " + k.lstrip("-").split("-")[0] + " journal: Operation not permitted\n")
                     self.exit_code = 1
                 return
-        if not self.can_read_journal:
+        matches: dict = {}
+        for a in rest:
+            if a == "+":
+                continue
+            if "=" in a and re.match(r"^[A-Z0-9_]+=", a):
+                f, _, val = a.partition("=")
+                matches.setdefault(f, set()).add(val)
+            elif a.startswith("/"):
+                matches.setdefault("_EXE", set()).add(a if not a.startswith(("/bin/", "/sbin/")) else "/usr" + a)
+            else:
+                self.errorWrite(f"Failed to add match '{a}': Invalid argument\n")
+                self.exit_code = 1
+                return
+        if since is not None and until is not None and since > until:
+            self.errorWrite("--since= must be before --until=.\n")
+            self.exit_code = 1
+            return
+        if not self.can_read_journal and not user_j:
             if not quiet:
                 self.errorWrite("Hint: You are currently not seeing messages from other users and the system.\n"
                                 "      Users in groups 'adm', 'systemd-journal' can see all messages.\n"
@@ -1789,31 +2982,92 @@ class Command_journalctl(SystemUnits):
             self.errorWrite("No journal files were opened due to insufficient permissions.\n")
             self.exit_code = 1
             return
-        ev = self.journal()
+        v = visit(self.protocol)
+        bl = v.H.boots
+        ev = v.events()
+        if kern and boot is None:
+            boot = "0"
+        if boot is not None and boot != "all":
+            idx = None
+            m = re.match(r"^([0-9a-fA-F]{32})?([+-]?\d+)?$", boot)
+            if m and m.group(1):
+                ids = [self.bid(bs) for bs, _ in bl]
+                if m.group(1).lower() in ids:
+                    idx = ids.index(m.group(1).lower()) + int(m.group(2) or 0)
+            elif m and m.group(2) is not None:
+                off = int(m.group(2))
+                idx = len(bl) - 1 + off if off <= 0 else off - 1
+            if idx is None or not (0 <= idx < len(bl)):
+                self.errorWrite(f"Data from the specified boot ({boot}) is not available: No such boot ID in journal\n")
+                self.exit_code = 1
+                return
+            bs, be = bl[idx]
+            lo = _bisect.bisect_left(v.times, bs - 0.5)
+            hi = len(ev) if idx == len(bl) - 1 else _bisect.bisect_left(v.times, bl[idx + 1][0] - 0.5)
+            ev = ev[lo:hi]
+        if since is not None:
+            ev = ev[_bisect.bisect_left([e[J_T] for e in ev], since):]
+        if until is not None:
+            ev = ev[:_bisect.bisect_right([e[J_T] for e in ev], until)]
         if kern:
-            ev = [e for e in ev if e["kern"]]
+            ev = [e for e in ev if e[J_KERN]]
+        if user_j:
+            want = f"user@{self.uid}.service"
+            ev = [e for e in ev if e[J_UNIT] == want and e[J_PID] != 1]
+            if uunits:
+                ev = []
         if units:
-            names = {(self.find(x) or {"name": self.norm(x)})["name"] for x in units}
-            ev = [e for e in ev if e["unit"] in names]
-        if ident:
-            ev = [e for e in ev if e["ident"] == ident]
+            pats = []
+            for x in units:
+                pats.append(self.norm(x) if not any(c in x for c in "*?[") else x)
+            ev = [e for e in ev if e[J_UNIT] and any(fnmatch.fnmatchcase(e[J_UNIT], p) for p in pats)]
+        if idents:
+            ev = [e for e in ev if e[J_ID] in idents]
+        if xidents:
+            ev = [e for e in ev if e[J_ID] not in xidents]
+        for f, vals in matches.items():
+            ev = [e for e in ev if self.field(e, f, bl, self.host) in vals]
+        if prio is not None:
+            ev = [e for e in ev if prio[0] <= e[J_PRIO] <= prio[1]]
         if grep:
             try:
-                rg = re.compile(grep)
-                ev = [e for e in ev if rg.search(e["msg"])]
+                flags = 0 if (case if case is not None else any(c.isupper() for c in grep)) else re.I
+                rg = re.compile(grep, flags)
+                ev = [e for e in ev if rg.search(e[J_MSG])]
             except re.error:
-                pass
+                self.errorWrite(f'Failed to compile pattern "{grep}"\n')
+                self.exit_code = 1
+                return
         if n is None and follow:
             n = 10
-        if n is not None:
+        if n is None and pager_end:
+            n = 1000
+        if n is not None and n >= 0:
             ev = ev[-n:] if n else []
         if rev:
             ev = ev[::-1]
         if not ev:
-            self.write("-- No entries --\n")
+            if not quiet:
+                self.write("-- No entries --\n")
             return
+        out = []
+        short = outfmt.startswith("short") or outfmt == "with-unit"
+        cache = v.__dict__.setdefault("_short", {})  # rendered lines, reused by later journalctl runs of this session
+        prev = None
         for e in ev:
-            self.write((e["msg"] if outfmt == "cat" else self.jline(e)) + "\n")
+            if short and not quiet:
+                b = self.bidx(e[J_T], bl)
+                if prev is not None and b != prev:
+                    out.append(f"-- Boot {self.bid(bl[b][0])} --")
+                prev = b
+            if outfmt == "short" and not nohost:
+                ln = cache.get(id(e))
+                if ln is None:
+                    ln = cache[id(e)] = self.fmt(e, outfmt, nohost, bl)
+                out.append(ln)
+            else:
+                out.append(self.fmt(e, outfmt, nohost, bl))
+        self.write("\n".join(out) + "\n")
 
 
 for _c, _n in ((Command_systemctl, "systemctl"), (Command_hostnamectl, "hostnamectl"),
@@ -2017,10 +3271,18 @@ class Command_ip(Base):
             self.write(f"{i['idx']}: {i['name']}: <{i['flags']}> mtu {i['mtu']} qdisc {i['qdisc']} state {i['state']} mode DEFAULT group default qlen {i['qlen']}\n"
                        f"    link/{i['link']} {i['mac']} brd {i['brd']}\n")
             if o["stats"]:
-                self.write("    RX:  bytes packets errors dropped  missed   mcast           \n"
-                           f"    {i['rxb']:<10}{i['rxp']:<8}{0:<7}{0:<8}{0:<7}{0:<7}\n"
-                           "    TX:  bytes packets errors dropped carrier collsns           \n"
-                           f"    {i['txb']:<10}{i['txp']:<8}{0:<7}{0:<8}{0:<7}{0:<7}\n")
+                c = [9, 7, 6, 7, 7, 7, 10]  # iproute2 6.1 size_columns(): header widths grown to the numbers
+                for a, b in ((i["rxb"], i["txb"]), (i["rxp"], i["txp"])):
+                    k = 0 if a is i["rxb"] else 1
+                    c[k] = max(c[k], len(str(a)), len(str(b)))
+                hdr = "    {x}: {b:>{w0}} {p:>{w1}} {e:>{w2}} {d:>{w3}} {m:>{w4}} {c5:>{w5}} {z:>{w6}}\n"
+                num = "    " + "".join(f"{{{j}:>{c[j]}}} " for j in range(6)) + "\n"
+                self.write(hdr.format(x="RX", b="bytes", p="packets", e="errors", d="dropped", m="missed", c5="mcast", z="",
+                                      w0=c[0] - 4, w1=c[1], w2=c[2], w3=c[3], w4=c[4], w5=c[5], w6=c[6])
+                           + num.format(i["rxb"], i["rxp"], 0, 0, 0, 0)
+                           + hdr.format(x="TX", b="bytes", p="packets", e="errors", d="dropped", m="carrier", c5="collsns",
+                                        z="", w0=c[0] - 4, w1=c[1], w2=c[2], w3=c[3], w4=c[4], w5=c[5], w6=c[6])
+                           + num.format(i["txb"], i["txp"], 0, 0, 0, 0))
 
     # ---- route -----------------------------------------------------------------------------------
     def routes(self, fam):
@@ -2806,10 +4068,13 @@ _reg(Command_blkid, "blkid", ("/usr/sbin", "/sbin"))
 # =====================================================================================================
 # file / stat / readlink / realpath
 # =====================================================================================================
-def _ino(path: str) -> int:
-    if path == "/":
-        return 2
-    return 131074 + int(_sha1("ino:" + path)[:6], 16) % 3800000
+def _ino(path: str, fs=None, follow: bool = False) -> int:
+    """Same inode numbers as ls -i (fmtcmds._ino): symlinked directories resolved, a symlink keeps its own."""
+    try:
+        from cowrie.commands.fmtcmds import _ino as _fino
+        return _fino(path, fs, follow)
+    except Exception:
+        return 2 if path == "/" else 131074 + int(_sha1("ino:" + path)[:6], 16) % 3800000
 
 
 class Command_file(Base):
@@ -3071,7 +4336,7 @@ class Command_stat(Base):
             nameline = nm
             if n[F.A_TYPE] == F.T_LINK:
                 nameline = f"{nm} -> {n[F.A_TARGET]}"
-            ino = _ino(p)
+            ino = _ino(p, self.fs, follow=n[F.A_TYPE] != F.T_LINK)
             uid, gid = n[F.A_UID], n[F.A_GID]
             self.write(f"  File: {nameline}\n  Size: {size:<10}\tBlocks: {blocks:<10} IO Block: 4096   {typ}\n"
                        f"Device: 8,1\tInode: {ino:<10} Links: {links}\n"
@@ -3100,7 +4365,7 @@ class Command_stat(Base):
             typ = "regular empty file"
         rep = {"n": nm, "N": f"'{nm}'" + (f" -> '{n[F.A_TARGET]}'" if n[F.A_TYPE] == F.T_LINK else ""), "s": str(size),
                "a": f"{n[F.A_MODE] & 0o7777:o}", "A": self.modestr(n), "u": str(uid), "g": str(gid), "U": self.uname(uid),
-               "G": self.gname(gid), "F": typ, "i": str(_ino(p)), "h": str(links), "b": str(((size + 4095) // 4096) * 8),
+               "G": self.gname(gid), "F": typ, "i": str(_ino(p, self.fs, follow=n[F.A_TYPE] != F.T_LINK)), "h": str(links), "b": str(((size + 4095) // 4096) * 8),
                "B": "512", "d": "2049", "D": "801", "f": f"{n[F.A_MODE]:x}", "o": "4096", "t": "0", "T": "0", "m": "/",
                "y": f"{gm(t, '%Y-%m-%d %H:%M:%S')}.{ns:09d} +0000", "Y": str(int(t)), "z": f"{gm(t, '%Y-%m-%d %H:%M:%S')}.{ns:09d} +0000",
                "Z": str(int(t)), "x": self.tfmt(n, p, "a"), "X": str(int(t)), "w": self.tfmt(n, p, "b"), "W": str(int(t)),
@@ -3575,19 +4840,41 @@ class Command_getent(Base):
             key = lambda ln: (ln.split(":")[0],)  # noqa: E731
         elif db in ("hosts", "ahosts", "ahostsv4"):
             ip = self.ipaddr()
-            rows = [f"127.0.0.1       localhost", f"{ip:<15} {self.host}"]
+            ents = []  # (addr, [names]) from the fake /etc/hosts, like glibc's files backend
+            try:
+                for ln in self.text("/etc/hosts").splitlines():
+                    f = ln.split("#", 1)[0].split()
+                    if len(f) >= 2:
+                        ents.append((f[0], f[1:]))
+            except Exception:
+                ents = []
+            if not ents:
+                ents = [("127.0.0.1", ["localhost"]), (ip, [self.host])]
+            v4 = db == "ahostsv4"
+
+            def row(addr, names):
+                return f"{addr:<15} " + " ".join(names)
+
             if keys:
                 res = []
                 for k in keys:
-                    if k in ("localhost", "127.0.0.1"):
-                        res.append("127.0.0.1       localhost")
-                    elif k in (self.host, ip):
-                        res.append(f"{ip:<15} {self.host}")
+                    hit = None
+                    if re.match(r"^[0-9.]+$", k) or ":" in k:
+                        hit = next((e for e in ents if e[0] == k), None)
                     else:
+                        cands = [e for e in ents if k in e[1]]
+                        six = [e for e in cands if ":" in e[0]]
+                        four = [e for e in cands if ":" not in e[0]]
+                        hit = (four or [None])[0] if v4 else ((six or four or [None])[0])
+                        if hit is None and k == self.host:
+                            hit = (ip, [self.host])
+                    if hit is None:
                         self.exit_code = 2
+                    else:
+                        res.append(row(*hit))
                 self.write("".join(r + "\n" for r in res))
                 return
-            self.write("".join(r + "\n" for r in rows))
+            self.write("".join(row(a, n) + "\n" for a, n in ents if not (v4 and ":" in a)))
             return
         elif db == "services":
             for k in keys:
@@ -4794,3 +6081,5 @@ class Command_zcat(Command_gzip):
 _reg(Command_gzip, "gzip")
 _reg(Command_gunzip, "gunzip")
 _reg(Command_zcat, "zcat")
+
+_threading.Thread(target=_prewarm, name="sysextra-history", daemon=True).start()

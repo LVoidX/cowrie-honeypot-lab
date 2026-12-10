@@ -242,11 +242,17 @@ for day in range(start_day, NOW // 86400):
 put("/var/log/borg/offsite.log", "".join(off), gid=4, mode=0o640, t=last_night + 3 * 3600 + 15 * 60 + 900)
 put("/var/log/borg/check.log", "".join(chk), gid=4, mode=0o640, t=last_night)
 put("/var/log/borg/compact.log", "".join(cmp_), gid=4, mode=0o640, t=last_night)
-mkdir(f"/var/log/journal/{MACHINE_ID}", gid=999, mode=0o2755, t=BOOT)
+mkdir(f"/var/log/journal/{MACHINE_ID}", gid=999, mode=0o2755, t=BOOT + 4)
 d = node(f"/var/log/journal/{MACHINE_ID}")
+d[A_CTIME] = BOOT + 4
+# archived files are named <seqnum-id>-<first seqnum>-<first realtime in usec, 16 hex>; the previous boot ran
+# 2026-10-26 03:13:58 .. 2026-10-21 03:02:54 (sysextra's boot history), so that is where the archive starts/ends.
+_PREV_BOOT = ts("2026-10-26 03:13:58")
 for f, size, t in (("system.journal", 16777216, NOW - 300), ("user-1000.journal", 8388608, NOW - 4000),
-                   (f"system@{rnd('j1').getrandbits(128):032x}-0000000000000001-000{BOOT:x}.journal", 117440512, BOOT - 60),
-                   (f"user-1000@{rnd('j2').getrandbits(128):032x}-0000000000003a1f-000{BOOT - 9 * 86400:x}.journal", 8388608, BOOT - 9 * 86400)):
+                   (f"system@7019144b846aa1e57ef41583ad7f9446-0000000000000001-{_PREV_BOOT * 1000000:016x}.journal",
+                    71303168, BOOT - 554),
+                   (f"user-1000@{rnd('j2').getrandbits(128):032x}-0000000000003a1f-{(_PREV_BOOT + 18734) * 1000000 + 412907:016x}.journal",
+                    8388608, BOOT - 560)):
     d[A_CONTENTS].append([f, T_FILE, 0, 999, size, stat.S_IFREG | 0o640, t, None, None, None])
 mkdir("/var/log/private", mode=0o700, t=FIRSTBOOT)
 
@@ -259,7 +265,7 @@ put("/etc/hosts", f"""127.0.0.1	localhost
 ff02::1 ip6-allnodes
 ff02::2 ip6-allrouters
 
-# backup clients (office, via wg0)
+# backup clients (office LAN, site-to-site VPN on the gateway)
 """ + "".join(f"{ip}\t{h}\n" for h, ip, _ in CLIENTS), t=T_BORG + 2000)
 mkdir("/root/.ssh", mode=0o700, t=T_BORG + 2100)
 kh = ""
@@ -287,18 +293,44 @@ up_pkgs = ["libc6:amd64", "libc-bin:amd64", "openssh-client:amd64", "openssh-ser
            "libssl3:amd64", "openssl:amd64", "tzdata:all", "libsystemd0:amd64", "systemd:amd64", "libudev1:amd64",
            "curl:amd64", "libcurl4:amd64", "sudo:amd64", "rsync:amd64", "libexpat1:amd64", "python3.11:amd64",
            "libpython3.11-stdlib:amd64", "libgnutls30:amd64", "libxml2:amd64", "less:amd64", "vim-tiny:amd64"]
+# real version chains (audit 12-10: random "7.8-4+deb12u5 -> 3.5-4+deb12u7" versions were impossible): every
+# upgrade of a package goes ...+deb12u(N-1) -> +deb12uN, ending at the version dpkg -l shows today.
+def _ver(pkg):
+    m = re.search(r"^Version: (\S+)", stanzas.get(pkg.split(":")[0], ""), re.M)
+    return m.group(1) if m else None
+_chain = {}
+for p in up_pkgs:
+    v = _ver(p)
+    m = re.match(r"(.*\+deb12u)(\d+)$", v or "")
+    if m and int(m.group(2)) >= 2:
+        _chain[p] = [m.group(1), int(m.group(2))]
+_events = []
 day = DAY(T_BORG) + 9
 while day < NOW // 86400 - 2:
     r = rnd(f"apt{day}")
-    t = day * 86400 + 6 * 3600 + r.randint(0, 3000)
-    chosen = sorted(r.sample(up_pkgs, r.randint(1, 4)))
-    hist.append(f"""
+    _events.append((day, r, sorted(r.sample(sorted(_chain), min(len(_chain), r.randint(1, 3))))))
+    day += r.randint(6, 16)
+# walk backwards from today so the newest upgrade of each package lands on its installed version
+_steps = {p: c[1] for p, c in _chain.items()}
+_rows = []
+for day, r, chosen in reversed(_events):
+    ups = []
+    for p in chosen:
+        n = _steps[p]
+        if n < 2:
+            continue
+        pre = _chain[p][0]
+        ups.append(f"{p} ({pre}{n - 1}, {pre}{n})")
+        _steps[p] = n - 1
+    if ups:
+        t = day * 86400 + 6 * 3600 + r.randint(0, 3000)
+        _rows.append(f"""
 Start-Date: {time.strftime('%Y-%m-%d  %H:%M:%S', time.gmtime(t))}
 Commandline: /usr/bin/unattended-upgrade
-Upgrade: {', '.join(f"{p} ({r.randint(1, 9)}.{r.randint(0, 20)}-{r.randint(1, 4)}+deb12u{r.randint(1, 5)}, {r.randint(1, 9)}.{r.randint(0, 20)}-{r.randint(1, 4)}+deb12u{r.randint(6, 9)})" for p in chosen)}
+Upgrade: {', '.join(sorted(ups))}
 End-Date: {time.strftime('%Y-%m-%d  %H:%M:%S', time.gmtime(t + r.randint(8, 60)))}
 """)
-    day += r.randint(6, 16)
+hist += list(reversed(_rows))
 put("/var/log/apt/history.log", "".join(hist), mode=0o644, t=ts("2026-10-20 06:25:41"))
 
 
@@ -515,3 +547,166 @@ for i, dev in enumerate(("sda", "sdb")):
     link(f"/dev/block/8:{16 * i}", f"../{dev}", t=BOOT)
 for p, mn in (("sda1", 1), ("sda14", 14), ("sda15", 15), ("sdb1", 17)):
     link(f"/dev/block/8:{mn}", f"../{p}", t=BOOT)
+
+# /etc/debian_version follows base-files (12.4+deb12uN ships "12.N"); audit 12-10 saw 12.5 next to deb12u15
+_bf = re.search(r"\+deb12u(\d+)$", _ver("base-files") or "")
+if _bf:
+    put("/etc/debian_version", f"12.{_bf.group(1)}\n", t=ts("2026-10-20 06:25:41"))
+
+# /proc/sys (audit 12-10: `cat /proc/sys/kernel/pid_max` -> No such file). One file per key in sysextra's SYSCTL table,
+# so `cat` and `sysctl` always agree. Real /proc files show size 0. Keys the runtime fills ({bootid}, {randuuid})
+# are left to procdyn if it already has them.
+import ast as _ast
+_src = open(f"{COWRIE}/src/cowrie/commands/sysextra.py", encoding="utf-8").read()
+_m = re.search(r"^SYSCTL = (\{.*?^\})", _src, re.S | re.M)
+_sysctl = _ast.literal_eval(_m.group(1)) if _m else {}
+_kbuild = "#1 SMP PREEMPT_DYNAMIC Debian 6.1.90-1 (2024-05-03)"
+for _k, _v in sorted(_sysctl.items()):
+    if "{bootid}" in _v or "{randuuid}" in _v:
+        continue
+    _v = _v.replace("{host}", HOST).replace("{krel}", KVER).replace("{kver}", _kbuild)
+    _p = "/proc/sys/" + _k.replace(".", "/")
+    if _k.startswith("net.ipv4.conf.") or _k.startswith("net.ipv6.conf."):
+        _parts = _k.split(".")  # interface names never contain dots here
+        _p = "/proc/sys/" + "/".join(_parts)
+    put(_p, _v + "\n", mode=0o444 if _k in ("fs.file-nr", "fs.inode-nr", "kernel.random.entropy_avail") else 0o644, t=BOOT)
+    node(_p)[A_SIZE] = 0
+put("/proc/sys/kernel/dmesg_restrict", "1\n", t=BOOT); node("/proc/sys/kernel/dmesg_restrict")[A_SIZE] = 0  # Debian kernel default
+print("proc/sys files:", len(_sysctl))
+
+# enabled units (audit 12-10: list-unit-files said rsync/cron/networkd enabled, multi-user.target.wants had only 2).
+# Debian 12 links point at /lib/systemd/system/<unit> (absolute).
+_T = FIRSTBOOT + 60
+for _want, _units in {
+    "multi-user.target.wants": ["cron.service", "e2scrub_reap.service", "remote-fs.target", "rsync.service",
+                                "ssh.service", "systemd-networkd.service", "unattended-upgrades.service"],
+    "timers.target.wants": ["apt-daily-upgrade.timer", "apt-daily.timer", "dpkg-db-backup.timer", "e2scrub_all.timer",
+                            "fstrim.timer", "logrotate.timer", "man-db.timer"],
+    "getty.target.wants": ["getty@tty1.service"],
+    "sysinit.target.wants": ["systemd-pstore.service", "systemd-timesyncd.service"],
+    "network-online.target.wants": ["systemd-networkd-wait-online.service"],
+    "sockets.target.wants": ["systemd-networkd.socket"],
+}.items():
+    for _u in _units:
+        link(f"/etc/systemd/system/{_want}/{_u}", f"/lib/systemd/system/{_u}", t=_T)
+for _alias, _u in (("sshd.service", "ssh.service"), ("dbus-org.freedesktop.network1.service", "systemd-networkd.service"),
+                   ("dbus-org.freedesktop.timesync1.service", "systemd-timesyncd.service")):
+    link(f"/etc/systemd/system/{_alias}", f"/lib/systemd/system/{_u}", t=_T)
+
+# unattended-upgrades config (audit 12-10: a box with unattended-upgrades still runs a 2024 kernel). mark excluded
+# kernels: they need a reboot and the nightly borg runs must not be interrupted -> a plausible, visible reason.
+put("/etc/apt/apt.conf.d/20auto-upgrades", 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n',
+    t=T_BORG + 600)
+put("/etc/apt/apt.conf.d/50unattended-upgrades", """// Unattended-Upgrade::Origins-Pattern controls which packages are
+// upgraded.
+//
+// Lines below have the format "keyword=value,...".  A
+// package will be upgraded only if the values in its metadata match
+// all the supplied keywords in a line.  (In other words, omitted
+// keywords are wild cards.) The keywords originate from the Release
+// file, but several aliases are accepted.  The accepted keywords are:
+//   a,archive,suite (eg, "stable")
+//   c,component     (eg, "main", "contrib", "non-free")
+//   l,label         (eg, "Debian", "Debian-Security")
+//   o,origin        (eg, "Debian", "Unofficial Multimedia Packages")
+//   n,codename      (eg, "jessie", "jessie-updates")
+//     site          (eg, "http.debian.net")
+// The available values on the system are printed by the command
+// "apt-cache policy", and can be debugged by running
+// "unattended-upgrades -d" and looking at the log file.
+//
+// Within lines unattended-upgrades allows 2 macros whose values are
+// derived from /etc/debian_version:
+//   ${distro_id}            Installed origin.
+//   ${distro_codename}      Installed codename (eg, "buster")
+Unattended-Upgrade::Origins-Pattern {
+        // Codename based matching:
+        // This will follow the migration of a release through different
+        // archives (e.g. from testing to stable and later oldstable).
+        // Software will be the latest available for the named release,
+        // but the Debian release itself will not be automatically upgraded.
+//      "origin=Debian,codename=${distro_codename}-updates";
+//      "origin=Debian,codename=${distro_codename}-proposed-updates";
+        "origin=Debian,codename=${distro_codename},label=Debian";
+        "origin=Debian,codename=${distro_codename},label=Debian-Security";
+        "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+
+        // Archive or Suite based matching:
+        // Note that this will silently match a different release after
+        // migration to the specified archive (e.g. testing becomes the
+        // new stable).
+//      "o=Debian,a=stable";
+//      "o=Debian,a=stable-updates";
+//      "o=Debian,a=proposed-updates";
+//      "o=Debian Backports,a=${distro_codename}-backports,l=Debian Backports";
+};
+
+// Python regular expressions, matching packages to exclude from upgrading
+Unattended-Upgrade::Package-Blacklist {
+    // kernels by hand in the maintenance window, a reboot kills running borg jobs -- mark
+    "linux-";
+};
+
+// This option controls whether the development release of Ubuntu will be
+// upgraded automatically. Valid values are "true", "false", and "auto".
+Unattended-Upgrade::DevRelease "auto";
+
+// Split the upgrade into the smallest possible chunks so that
+// they can be interrupted with SIGTERM. This makes the upgrade
+// a bit slower but it has the benefit that shutdown while a upgrade
+// is running is possible (with a small delay)
+//Unattended-Upgrade::MinimalSteps "true";
+
+// Send email to this address for problems or packages upgrades
+// If empty or unset then no email is sent, make sure that you
+// have a working mail setup on your system. A package that provides
+// 'mailx' must be installed. E.g. "user@example.com"
+//Unattended-Upgrade::Mail "";
+
+// Remove unused automatically installed kernel-related packages
+// (kernel images, kernel headers and kernel version locked tools).
+//Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+
+// Automatically reboot *WITHOUT CONFIRMATION* if
+//  the file /var/run/reboot-required is found after the upgrade
+//Unattended-Upgrade::Automatic-Reboot "false";
+
+// Enable logging to syslog. Default is False
+// Unattended-Upgrade::SyslogEnable "false";
+""", t=T_BORG + 640)
+
+# symlink targets (audit 12-10: `awk -> usr/bin/mawk`, `sh -> usr/bin/dash`): the package fetch stored targets
+# relative to /, which ls -l shows and a real resolver can't follow. Rewrite every relative target that doesn't
+# resolve from its own folder but does from /: the alternatives system and systemd use absolute paths, everything
+# else gets the short relative path dpkg would ship (dash, ../lib/x).
+def _resolves(path):
+    return node(path) is not None
+_fixed = 0
+for _p, _n in list(walk()):
+    if _n[A_TYPE] != T_LINK or not _n[A_TARGET] or _n[A_TARGET].startswith("/"):
+        continue
+    _d = os.path.dirname(_p) or "/"
+    _t = _n[A_TARGET]
+    if _resolves(os.path.normpath(os.path.join(_d, _t))) or not _resolves("/" + _t):
+        continue
+    _abs = "/" + _t
+    if _p.startswith(("/etc/alternatives/", "/etc/systemd/")) or _abs.startswith("/etc/alternatives/"):
+        _new = _abs
+    else:
+        _rel = os.path.relpath(_abs, _d)
+        _new = _rel if _rel.count("..") <= 1 else _abs
+    _n[A_TARGET], _n[A_SIZE] = _new, len(_new)
+    _fixed += 1
+# Debian's awk is an alternative: /usr/bin/awk -> /etc/alternatives/awk -> /usr/bin/mawk
+if node("/usr/bin/mawk"):
+    link("/etc/alternatives/awk", "/usr/bin/mawk", t=IMAGE)
+    link("/usr/bin/awk", "/etc/alternatives/awk", t=IMAGE)
+if node("/lib64/ld-linux-x86-64.so.2"):
+    link("/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", t=IMAGE)
+print("symlink targets fixed:", _fixed)
+
+# net-tools is not installed on a Debian 12 cloud image: `ifconfig` must be "command not found" (stock Cowrie's
+# ifconfig had its own random MAC/counters that contradicted `ip`). apply.sh drops the command registration too.
+for _p in ("/sbin/ifconfig", "/usr/sbin/ifconfig", "/bin/ifconfig", "/usr/bin/ifconfig"):
+    if node(_p) is not None:
+        remove(_p)

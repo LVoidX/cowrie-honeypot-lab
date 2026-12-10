@@ -84,7 +84,7 @@ sudo -u cowrie cowrie-env/bin/python patches/cut_chars.py
 sudo -u cowrie cowrie-env/bin/python patches/proc_dynamic.py  # /proc/self + /proc/$$ + session pids, kernel/random/boot_id
 sudo -u cowrie cowrie-env/bin/python patches/grep_fix.py  # GNU grep 3.8 clone (-v/-n/-o/-r/-A.., BRE/ERE), egrep/fgrep/rgrep
 sudo -u cowrie cowrie-env/bin/python patches/relink.py  # relative symlinks (mkfs.ext4 -> mke2fs) resolve
-for m in shellbits fmtcmds sysextra dfmount sudofix binstubs; do  # binstubs: every /usr/bin + /usr/sbin program
+for m in shellbits fmtcmds sysextra dfmount sudofix fileident mawk textfix binstubs; do  # binstubs: every /usr/bin + /usr/sbin program
   install -o cowrie -g cowrie -m 644 patches/$m.py src/cowrie/commands/$m.py
   grep -q "\"$m\"" src/cowrie/commands/__init__.py ||     sed -i "s/^    \"netfw\",/    \"$m\",  # lab realism patch
     \"netfw\",/" src/cowrie/commands/__init__.py
@@ -99,13 +99,16 @@ if "EUI-64" not in s:
                             'inet6 = f"fe80::{_m[0] ^ 2:x}{_m[1]:02x}:{_m[2]:02x}ff:fe{_m[3]:02x}:{_m[4]:02x}{_m[5]:02x}/64"'))
     print("ifconfig patched")
 PY
+# round 7: net-tools isn't on Debian 12 -> ifconfig is "command not found" (its random MAC contradicted `ip`)
+sed -i 's|^commands\["/sbin/ifconfig"\] = Command_ifconfig$|# commands["/sbin/ifconfig"] = Command_ifconfig  # lab: no net-tools|; s|^commands\["ifconfig"\] = Command_ifconfig$|# commands["ifconfig"] = Command_ifconfig  # lab: no net-tools|' src/cowrie/commands/ifconfig.py
 # The filesystem itself (var/custom-fs.pickle + honeyfs + realism/rootfs) is NOT rebuilt here: it survives Cowrie updates.
 # To rebuild it: tools/rootfs_fetch.py -> /root/hp-rootfs once, then as root
 #   python3 patches/build_fs.py /home/cowrie/cowrie /root/hp-rootfs   (always starts from var/custom-fs.pickle.orig)
 # config: own process list (realism/processes.json) + fixed boot date 2026-10-21 03:12 UTC
 grep -q '^processes = ' etc/cowrie.cfg || sed -i 's|^\[shell\]$|[shell]\nprocesses = /home/cowrie/cowrie/realism/processes.json|' etc/cowrie.cfg
 grep -q '^boot_epoch = ' etc/cowrie.cfg || sed -i 's|^\[honeypot\]$|[honeypot]\nboot_epoch = 1792552320|' etc/cowrie.cfg
-sudo -u cowrie env PYTHONPATH=src cowrie-env/bin/python -c "import cowrie.shell.honeypot, cowrie.shell.protocol, cowrie.commands.base, cowrie.commands.coreutils_extra, cowrie.commands.netfw, cowrie.commands.shellbits, cowrie.commands.fmtcmds, cowrie.commands.sysextra, cowrie.commands.dfmount, cowrie.commands.sudofix, cowrie.commands.binstubs, cowrie.commands.which, cowrie.commands.ps; print('imports ok')"
+grep -q '^session_cpu_limit = ' etc/cowrie.cfg || sed -i 's|^\[honeypot\]$|[honeypot]\nsession_cpu_limit = 30|' etc/cowrie.cfg  # round 7: journal pipes cost ~1 s each
+sudo -u cowrie env PYTHONPATH=src cowrie-env/bin/python -c "import cowrie.shell.honeypot, cowrie.shell.protocol, cowrie.commands.base, cowrie.commands.coreutils_extra, cowrie.commands.netfw, cowrie.commands.shellbits, cowrie.commands.fmtcmds, cowrie.commands.sysextra, cowrie.commands.dfmount, cowrie.commands.sudofix, cowrie.commands.fileident, cowrie.commands.mawk, cowrie.commands.textfix, cowrie.commands.binstubs, cowrie.commands.which, cowrie.commands.ps; print('imports ok')"
 systemctl restart cowrie
 sleep 6
 systemctl is-active cowrie

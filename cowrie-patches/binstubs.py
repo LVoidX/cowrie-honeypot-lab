@@ -8092,6 +8092,7 @@ class Command_misc(B):
                 return
             self.write("(none)\n")
             return
+        self.write("\n")  # dnsdomainname = hostname -d: no DNS domain -> an empty line
 
     c_domainname = c_nisdomainname = c_ypdomainname = c_dnsdomainname
 

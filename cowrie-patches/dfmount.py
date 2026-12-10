@@ -145,7 +145,12 @@ class Command_df(HoneyPotCommand):
             line = [src] + ([t] if typ else [])
             if inodes:
                 ino = size // 16 if t == "ext4" else (size // 4 or 1)
-                iu = used // 40 if t == "ext4" else 1
+                # audit 12-10: used//40 gave 28M inodes on /srv/backup, impossible for a Borg store (a few
+                # thousand ~500 MB segment files + www01's rsync tree). Realistic counts per mount instead.
+                iu = {"/": 97412, "/srv/backup": 41873, "/boot/efi": 0, "/run": 812, "/dev": 452,
+                      "/run/lock": 3}.get(tgt, 1 if t == "tmpfs" else 0)
+                if t == "vfat":
+                    ino = iu = 0
                 line += [str(ino), str(iu), str(ino - iu), f"{-(-iu * 100 // ino)}%" if ino else "-"]
             else:
                 tot = [tot[0] + size, tot[1] + used, tot[2] + avail]

@@ -75,10 +75,87 @@ def attach(protocol: Any) -> None:
     fs = getattr(protocol, "fs", None)
     if fs is None:
         return
+    try:
+        from cowrie.commands import sysextra as _sx
+        _sx.init_login_pid(protocol)  # sshd/shell pids where the box's pid counter is at login time
+    except Exception:
+        pass
     pd = getattr(fs, "procdyn", None)
     if pd is None:
         pd = fs.procdyn = ProcDyn(fs)
     pd.add(protocol)
+
+
+def _sx_session(p) -> int:
+    try:
+        from cowrie.commands import sysextra as _sx
+        return int(_sx.session_number(p))
+    except Exception:
+        return 10 + int(getattr(p, "sessionno", 0) or 0) % 900
+
+
+def _sx():
+    from cowrie.commands import sysextra
+    return sysextra
+
+
+def _ut(typ, pid, line, uid_, user, host, t, addr="0.0.0.0"):
+    """one struct utmp (384 bytes, x86-64)"""
+    import socket as _so
+    import struct as _st
+    try:
+        a = _so.inet_aton(addr) + bytes(12)
+    except OSError:
+        a = bytes(16)
+    return _st.pack("<hhi32s4s32s256shhiii16s20s", typ, 0, pid, line.encode()[:32], uid_.encode()[:4],
+                    user.encode()[:32], host.encode()[:256], 0, 0, 0, int(t), int((t % 1) * 1e6), a, bytes(20))
+
+
+def wtmp_records(p, now):
+    """(time, bytes) of every wtmp record up to now: boots, runlevels, shutdowns, logins, logouts."""
+    sx = _sx()
+    v = sx.visit(p)
+    krel = CowrieConfig.get("shell", "kernel_version", fallback=KERNEL_FALLBACK[0])
+    out = []
+    for k, (bs, be) in enumerate(v.H.boots):
+        out.append((bs, _ut(2, 0, "~", "~~", "reboot", krel, bs)))
+        out.append((bs + 11.2, _ut(1, 53, "~", "~~", "runlevel", krel, bs + 11.2)))
+        if be is not None:
+            out.append((be - 1.1, _ut(1, 48, "~", "~~", "shutdown", krel, be - 1.1)))
+    for st, en, user, tty, host, pid in v.wtmp():
+        line = tty if tty != "notty" else "ssh:notty"
+        uid_ = line[-4:] if line.startswith("pts/") else "ssh"
+        out.append((st, _ut(7, pid, line, uid_, user, host, st, host)))
+        if isinstance(en, (int, float)) and not isinstance(en, sx._Down) and en <= now:
+            out.append((en, _ut(8, pid, line, uid_, "", "", en)))
+    out = [r for r in out if r[0] <= now]
+    out.sort(key=lambda r: r[0])
+    return out
+
+
+def btmp_bytes(p, now):
+    fails, since = _sx().btmp_records(p, now)
+    recs = [_ut(6, 0, "ssh:notty", "", u, ip, t, ip) for t, u, ip in fails]
+    return b"".join(recs), (fails[-1][0] if fails else since)
+
+
+VAR_LOG = ("rsyncd.log", "wtmp", "btmp", "lastlog")
+
+
+def var_log(p, name, now):
+    """(bytes or None, size, mtime) of a /var/log file that grows with the box's history."""
+    if name == "rsyncd.log":
+        data, mt = _sx().rsyncd_log(p, now)
+        return data, len(data), mt
+    if name == "wtmp":
+        recs = wtmp_records(p, now)
+        return b"".join(r[1] for r in recs), 384 * len(recs), recs[-1][0] if recs else now
+    if name == "btmp":
+        data, mt = btmp_bytes(p, now)
+        return data, len(data), mt
+    if name == "lastlog":
+        return None, None, float(getattr(p, "logintime", now) or now)
+    return None, None, None
 
 
 class _View:
@@ -173,7 +250,7 @@ class ProcDyn:
                 listener = int(row["PID"])
         root = {"username": "root", "uid": 0, "gid": 0}
         me = {"username": lname, "uid": luid, "gid": lgid}
-        sess = 10 + int(getattr(p, "sessionno", 0) or 0) % 900  # = sysextra session_id() (loginctl/journal)
+        sess = _sx_session(p)  # = sysextra session_id() (loginctl / journal "New session N")
         scope = f"0::/user.slice/user-{luid}.slice/session-{sess}.scope\\n"
         reader = stack[-1].pid
         out: dict = {}
@@ -251,7 +328,7 @@ class ProcDyn:
                         [_node(str(n), T_LINK, uid, gid, 0o120700, t, [], tgt, 64) for n, tgt in pr.fds]),
                   _node("ns", T_DIR, uid, gid, 0o40511, t,
                         [_link(n, f"{n.split('_')[0]}:[{ino}]", t, uid=uid, gid=gid) for n, ino in NS]),
-                  _node("net", T_DIR, uid, gid, 0o40555, t, [])]
+                  _node("net", T_DIR, uid, gid, 0o40555, t, [_node("dev", T_FILE, 0, 0, 0o100444, t)])]
         task = _node("task", T_DIR, uid, gid, 0o40555, t, [_node(str(pr.pid), T_DIR, uid, gid, 0o40555, t, files)])
         return _node(str(pr.pid), T_DIR, uid, gid, 0o40555, t, files + [task])
 
@@ -265,12 +342,15 @@ class ProcDyn:
     # ---------------------------------------------------------------- getfile hook
     def getfile(self, path: str, follow: bool):
         pieces = [x for x in path.split("/") if x]
-        if not pieces or pieces[0] not in ("proc", "dev", "etc"):
+        if not pieces or pieces[0] not in ("proc", "dev", "etc", "var"):
             return MISS
         p = self.proto()
         if p is None:
             return MISS
         try:
+            if pieces[0] == "var":
+                self._var(p, pieces)
+                return MISS
             if pieces[0] == "etc":
                 return self._etc(pieces, follow)
             if pieces[0] == "dev":
@@ -278,6 +358,26 @@ class ProcDyn:
             return self._proc(p, pieces, follow)
         except Exception:
             return MISS
+
+    def _var(self, p, pieces):
+        """/var/log files that grow with the box's history: size + mtime updated in place on the tree's nodes."""
+        if pieces[1:2] != ["log"] or len(pieces) > 3:
+            return
+        import time as _time
+        now = _time.time()
+        base = self._raw(["var", "log"])
+        if base is None:
+            return
+        names = VAR_LOG if len(pieces) == 2 else ([pieces[2]] if pieces[2] in VAR_LOG else [])
+        for name in names:
+            n = next((x for x in base[A_CONTENTS] if x[A_NAME] == name), None)
+            if n is None or n[A_TYPE] != T_FILE:
+                continue
+            _d, size, mt = var_log(p, name, now)
+            if size is not None:
+                n[4] = size
+            if mt is not None:
+                n[6] = mt
 
     def _etc(self, pieces, follow):
         if pieces == ["etc"]:
@@ -375,12 +475,17 @@ class ProcDyn:
     # ---------------------------------------------------------------- file_contents hook
     def contents(self, path: str):
         pieces = [x for x in path.split("/") if x]
-        if len(pieces) < 2 or pieces[0] not in ("proc", "etc"):
+        if len(pieces) < 2 or pieces[0] not in ("proc", "etc", "var"):
             return None
         p = self.proto()
         if p is None:
             return None
         try:
+            if pieces[0] == "var":
+                if len(pieces) == 3 and pieces[1] == "log" and pieces[2] in VAR_LOG:
+                    import time as _time
+                    return var_log(p, pieces[2], _time.time())[0]
+                return None
             if pieces == ["etc", "mtab"]:
                 pieces = ["proc", "self", "mounts"]
             elif pieces[0] == "etc":
@@ -398,6 +503,8 @@ class ProcDyn:
             rest = pieces[2:]
             if rest[:2] == ["task", str(pid)]:
                 rest = rest[2:]
+            if rest == ["net", "dev"]:
+                return _sx().proc_net_dev(p)
             if len(rest) != 1:
                 return None
             return self._pidfile(p, pr, rest[0])
@@ -515,7 +622,7 @@ FS_GETFILE_OLD = '''        if path == "/":
 FS_GETFILE_NEW = '''        if path == "/":
             return self.fs
         _pd = getattr(self, "procdyn", None)  ''' + MARK + '''
-        if _pd is not None and path.lstrip("/").startswith(("proc", "dev", "etc")):
+        if _pd is not None and path.lstrip("/").startswith(("proc", "dev", "etc", "var/log")):
             _r = _pd.getfile(path, follow_symlinks)
             if _r is not _pd.MISS:
                 return _r
@@ -554,6 +661,12 @@ for path, edits in (("src/cowrie/shell/fs.py", [(FS_GETFILE_OLD, FS_GETFILE_NEW)
     p = pathlib.Path(path)
     s = p.read_text()
     if MARK in s:
+        old_pref = 'path.lstrip("/").startswith(("proc", "dev", "etc"))'
+        if old_pref in s:  # upgrade (2026-12-10): /var/log hook
+            s = s.replace(old_pref, 'path.lstrip("/").startswith(("proc", "dev", "etc", "var/log"))')
+            p.write_text(s)
+            print(f"{path} upgraded")
+            continue
         done += 1
         continue
     bak = p.with_suffix(".py.orig-procdyn")
