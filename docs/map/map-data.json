@@ -771,19 +771,19 @@
   "top": [
    {
     "password": "123456",
-    "count": 1089
+    "count": 1088
    },
    {
     "password": "1234",
-    "count": 386
+    "count": 382
    },
    {
     "password": "888888",
-    "count": 302
+    "count": 300
    },
    {
     "password": "0000",
-    "count": 299
+    "count": 298
    },
    {
     "password": "xc12345",
@@ -791,11 +791,11 @@
    },
    {
     "password": "123",
-    "count": 127
+    "count": 119
    },
    {
     "password": "12345",
-    "count": 114
+    "count": 113
    }
   ]
  },
