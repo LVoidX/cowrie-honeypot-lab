@@ -21,7 +21,7 @@
 
 <!-- TODO (you): one line per write-up as you add them -->
 1. Building it
-2. Making it convincing (and asking Claude, blind, to spot the honeypot)
+2. [Making it convincing: an AI auditing loop](writeups/02-making-it-convincing.md)
 3. What attacked it
 4. Malware breakdowns
 

@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 560" width="820" height="560" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7dd3fc"/>
+    </marker>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0f172a"/>
+      <stop offset="1" stop-color="#020617"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="820" height="560" rx="18" fill="url(#bg)"/>
+
+  <!-- centre -->
+  <circle cx="410" cy="290" r="92" fill="none" stroke="#1e293b" stroke-width="2" stroke-dasharray="4 6"/>
+  <text x="410" y="282" text-anchor="middle" fill="#e2e8f0" font-size="20" font-weight="700">AI auditing loop</text>
+  <text x="410" y="306" text-anchor="middle" fill="#94a3b8" font-size="13">repeat until it holds up</text>
+
+  <!-- arrows (drawn first, under the boxes) -->
+  <g stroke="#7dd3fc" stroke-width="2.2" fill="none" marker-end="url(#arr)">
+    <path d="M520,92 C600,100 650,130 664,168"/>
+    <path d="M668,262 C660,320 640,360 600,402"/>
+    <path d="M480,452 L338,452"/>
+    <path d="M218,402 C178,360 160,320 154,262"/>
+    <path d="M156,168 C172,130 220,100 298,92"/>
+  </g>
+
+  <!-- 1 blind audit -->
+  <g>
+    <rect x="300" y="40" width="220" height="96" rx="12" fill="#111827" stroke="#f97316" stroke-width="2"/>
+    <text x="410" y="66" text-anchor="middle" fill="#fdba74" font-size="12" font-weight="700">1 · BLIND AUDIT</text>
+    <text x="410" y="88" text-anchor="middle" fill="#e2e8f0" font-size="13">fresh AI agent, low-priv login</text>
+    <text x="410" y="106" text-anchor="middle" fill="#e2e8f0" font-size="13">not told it might be a honeypot</text>
+    <text x="410" y="124" text-anchor="middle" fill="#94a3b8" font-size="12">100–400 commands</text>
+  </g>
+
+  <!-- 2 tells -->
+  <g>
+    <rect x="560" y="170" width="220" height="92" rx="12" fill="#111827" stroke="#facc15" stroke-width="2"/>
+    <text x="670" y="196" text-anchor="middle" fill="#fde68a" font-size="12" font-weight="700">2 · LIST OF TELLS</text>
+    <text x="670" y="218" text-anchor="middle" fill="#e2e8f0" font-size="13">verdict + every giveaway:</text>
+    <text x="670" y="236" text-anchor="middle" fill="#e2e8f0" font-size="13">command, output, what real</text>
+    <text x="670" y="254" text-anchor="middle" fill="#e2e8f0" font-size="13">Debian 12 would print</text>
+  </g>
+
+  <!-- 3 triage -->
+  <g>
+    <rect x="480" y="404" width="220" height="96" rx="12" fill="#111827" stroke="#a78bfa" stroke-width="2"/>
+    <text x="590" y="430" text-anchor="middle" fill="#c4b5fd" font-size="12" font-weight="700">3 · MAIN CHAT TRIAGES</text>
+    <text x="590" y="452" text-anchor="middle" fill="#e2e8f0" font-size="13">groups tells by area,</text>
+    <text x="590" y="470" text-anchor="middle" fill="#e2e8f0" font-size="13">splits them over agents</text>
+    <text x="590" y="488" text-anchor="middle" fill="#94a3b8" font-size="12">owner decides the trade-offs</text>
+  </g>
+
+  <!-- 4 fix -->
+  <g>
+    <rect x="120" y="404" width="220" height="96" rx="12" fill="#111827" stroke="#34d399" stroke-width="2"/>
+    <text x="230" y="430" text-anchor="middle" fill="#6ee7b7" font-size="12" font-weight="700">4 · PARALLEL FIXES</text>
+    <text x="230" y="452" text-anchor="middle" fill="#e2e8f0" font-size="13">one agent per area, each in</text>
+    <text x="230" y="470" text-anchor="middle" fill="#e2e8f0" font-size="13">its own local Docker copy</text>
+    <text x="230" y="488" text-anchor="middle" fill="#94a3b8" font-size="12">of the honeypot</text>
+  </g>
+
+  <!-- 5 deploy -->
+  <g>
+    <rect x="40" y="170" width="220" height="92" rx="12" fill="#111827" stroke="#38bdf8" stroke-width="2"/>
+    <text x="150" y="196" text-anchor="middle" fill="#7dd3fc" font-size="12" font-weight="700">5 · DEPLOY + VERIFY</text>
+    <text x="150" y="218" text-anchor="middle" fill="#e2e8f0" font-size="13">patch the live box, retest</text>
+    <text x="150" y="236" text-anchor="middle" fill="#e2e8f0" font-size="13">every tell, zero errors,</text>
+    <text x="150" y="254" text-anchor="middle" fill="#e2e8f0" font-size="13">wipe our own test traces</text>
+  </g>
+</svg>
