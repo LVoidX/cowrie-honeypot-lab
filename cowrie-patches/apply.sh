@@ -7,6 +7,7 @@ cd $C
 chown -R cowrie:cowrie patches
 sudo -u cowrie cowrie-env/bin/python patches/bang_negation.py
 sudo -u cowrie cowrie-env/bin/python patches/shift_return.py
+sudo -u cowrie cowrie-env/bin/python patches/local_scope.py
 sudo -u cowrie cowrie-env/bin/python patches/trap.py
 sudo -u cowrie cowrie-env/bin/python patches/case_quotes.py
 sudo -u cowrie cowrie-env/bin/python patches/glob_expand.py

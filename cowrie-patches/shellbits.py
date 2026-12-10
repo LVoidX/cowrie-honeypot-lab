@@ -708,6 +708,12 @@ class Command_declare(Base):
             if opt_p:
                 self.print_one(nm)
                 continue
+            if self.force_local:  # 12-10: remember the caller's value; _call_function's restore puts it back
+                frames = getattr(self.shell, "_local_frames", None)
+                if frames and nm not in frames[-1]:
+                    frames[-1][nm] = self.environ.get(nm)
+                    if not m:
+                        self.environ.pop(nm, None)
             fl = attrs.setdefault(nm, set())
             if "r" in fl and (m or on or off):
                 self.err(f"{name}: {nm}: readonly variable", 1)

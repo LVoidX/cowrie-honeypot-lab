@@ -154,3 +154,6 @@ Fixes:
   revshells time out like a filtered egress (~130 s), ^C = 130.
 - Limits: no `match` statement; urlopen doesn't fetch; >400k-step pure loops run until ^C; getpass echoes; perl -i no-op;
   os.system child errors use bash wording; pkill matches mark's own sshd (binstubs, not changed).
+
+## Round 8b (2026-12-10 afternoon)
+- `local` was a global assignment (f() { local d=x; }; f; echo $d -> x). New patches/local_scope.py: _call_function pushes a frame, `local` saves the caller value, function end restores/unsets. Found while replaying a Go-based emulation detector (92.118.39.x) and the "Flutter" dropper (dl.sh uses local inside functions).
