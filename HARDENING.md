@@ -215,3 +215,31 @@ Three parallel agents (shell / filesystem / logs+system), each with its own file
   tables; AWS key canary kept. Bot login bursts (several parallel root logins) now show as one foreign session.
   Per-IP history no longer doubles on every login. README explains the dates (OCI host move Oct 26, planned
   reboot Nov 4) and ends with a plain "old folder, check before deleting" line (trail unchanged).
+
+## Round 12: sweep #10 (2026-12-10 night, known-honeypot breadth sweep, 86 indicators: 15 high / 37 medium / 34 low)
+Six fixers in parallel, each with its own lab instance; every fix is a new module (r12_*.py, one line in apply.sh),
+verified live with the sweep's exact commands, 0 Tracebacks outside restarts.
+- sessions (r12_sessions.py): Debian login banner (uname line + motd + "Last login"), /run/motd.dynamic; other visitors'
+  logins listed independently of the viewer's own sessions; procps `w` time format; loginctl, /dev/pts and
+  coreutils-9.1 `who -a` agree with w/ps; chage as the user himself.
+- builtins + packages (r12_packages.py): Cowrie's canned netstat/iptables/yum/ftpget/tftp gone (not installed on
+  Debian 12); real apt/dpkg behaviour (frontend lock as a user, -s simulation, list --installed, --version), busybox
+  1.35 consistent with dpkg, man pages, nc with its files, python deps of cloud-init importable, one OpenSSL version.
+- user tools (r12_usertools.py): real `--help`/`--version` texts of 329 Debian 12 programs (captured from the real
+  binaries in a lab container); passwd/useradd/adduser/chpasswd with Debian's messages; finger/dig/lspci not installed;
+  ssh to localhost with the real host key fingerprint; scp usage; uname -p/-i.
+- coreutils + shell grammar (r12_coreutils_shell.py): tar archives, xargs -n, shuf -i, rm -v paths, test -w as a user,
+  hardlink protection, TZ, `date -d "next monday"`, echo -e escapes, stty follows the real window, perl POSIX::uname,
+  readonly, coproc, select, enable -n, disowned jobs survive.
+- /proc /sys hardware (r12_proc.py + r12_ca.json.gz): the box is now consistently the E2.1.Micro it really is (AMD EPYC
+  7551, 2 threads/1 core, 1 GB) across /proc, free/top/vmstat/ps, lscpu, dmesg, lsmod, metadata service; process
+  files, ca-certificates store (dpkg -V clean), cgroup/sysfs tree.
+- network + timing (r12_network.py): curl/wget/rsync and bash /dev/tcp to local ports answer like the real services
+  (sshd/rsyncd greetings, closed ports refused); ping/date/dd timings realistic; a CPU-budget bug that cut off
+  sessions listing /var/log/borg fixed; job "Done" notices.
+- 12b (live alert, 22:28 UTC): an operator (same OpenSSH 10.6 client + RSA key from two IPs) scp'd a 512-byte static
+  x86-64 "Hello, world!" ELF, ran it and left after "Exec format error" - a classic "do uploaded binaries run" honeypot
+  check. r12_elf.py: an x86 ELF run as ./file is read AS DATA by a tiny decoder (register loads + write/exit syscalls
+  only); a program that only prints constant text prints it with its exit code, other x86 programs exit 0 silently,
+  foreign architectures keep "Exec format error". Nothing is ever executed. Both of the bot's variants now print
+  "Hello, world!".

@@ -1093,7 +1093,7 @@ if _cpu is not None:
 _DMI = {"bios_vendor": "SeaBIOS", "bios_version": "1.16.2-debian-1.16.2-1", "bios_date": "04/01/2014",
         "bios_release": "0.0", "sys_vendor": "QEMU", "product_name": "Standard PC (Q35 + ICH9, 2009)",
         "product_version": "pc-q35-7.2", "product_family": "", "product_sku": "", "chassis_vendor": "QEMU",
-        "chassis_type": "1", "chassis_version": "pc-q35-7.2", "chassis_asset_tag": "", "board_vendor": "",
+        "chassis_type": "1", "chassis_version": "pc-q35-7.2", "chassis_asset_tag": "OracleCloud.com", "board_vendor": "",
         "board_name": "", "board_version": "", "board_asset_tag": ""}
 _DMI["modalias"] = ("dmi:bvnSeaBIOS:bvr1.16.2-debian-1.16.2-1:bd04/01/2014:br0.0:svnQEMU:pnStandardPC(Q35+ICH9,2009):"
                     "pvrpc-q35-7.2:cvnQEMU:ct1:cvrpc-q35-7.2:sku:")

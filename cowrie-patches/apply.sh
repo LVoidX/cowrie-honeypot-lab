@@ -103,10 +103,13 @@ sudo -u cowrie env PYTHONPATH=src cowrie-env/bin/python -c "import cowrie.shell.
 install -o cowrie -g cowrie -m 644 patches/hh_r11.py src/cowrie/shell/hh_r11.py
 sudo -u cowrie cowrie-env/bin/python patches/hh_r11.py
 sudo -u cowrie env PYTHONPATH=src cowrie-env/bin/python -c "import cowrie.shell.hh_r11, cowrie.shell.honeypot, cowrie.shell.bashparse; print('r11 imports ok')"
-for m in fsview shellbits fmtcmds sysextra dfmount sudofix fileident mawk textfix binstubs devices killfix persist pyeval perleval pyperl r8cmds vstream pystd_r11; do  # binstubs: every /usr/bin + /usr/sbin program
+for m in fsview shellbits fmtcmds sysextra dfmount sudofix fileident mawk textfix binstubs devices killfix persist pyeval perleval pyperl r8cmds vstream pystd_r11 r12_coreutils_shell; do  # binstubs: every /usr/bin + /usr/sbin program
   install -o cowrie -g cowrie -m 644 patches/$m.py src/cowrie/commands/$m.py
   grep -q "\"$m\"" src/cowrie/commands/__init__.py || sed -i "s/^    \"netfw\",/    \"$m\",  # lab realism patch\n    \"netfw\",/" src/cowrie/commands/__init__.py
 done
+# round 12 (packages): dpkg/apt/man/nc/busybox consistent with the fake dpkg status; no netstat/iptables/yum/ftpget/tftp (r12_packages.py)
+install -o cowrie -g cowrie -m 644 patches/r12_packages.py src/cowrie/commands/r12_packages.py && { grep -q "\"r12_packages\"" src/cowrie/commands/__init__.py || sed -i "s/^    \"netfw\",/    \"r12_packages\",  # lab realism patch round 12\n    \"netfw\",/" src/cowrie/commands/__init__.py; }
+install -o cowrie -g cowrie -m 644 patches/r12_sessions.py src/cowrie/commands/r12_sessions.py; grep -q '"r12_sessions"' src/cowrie/commands/__init__.py || sed -i 's/^    "netfw",/    "r12_sessions",  # lab realism patch: round 12 sessions\n    "netfw",/' src/cowrie/commands/__init__.py  # round 12 SESSIONS (sweep-10 A 1-8)
 # ifconfig/ip: link-local address derived from the MAC (EUI-64, fe80::) instead of a random "fexx::"
 sudo -u cowrie cowrie-env/bin/python - <<'PY'
 import pathlib
@@ -130,8 +133,12 @@ grep -q '^session_cpu_limit = ' etc/cowrie.cfg || sed -i 's|^\[honeypot\]$|[hone
 sed -i 's/^version = SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u[0-9]*$/version = SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u10/' etc/cowrie.cfg
 # round 9: the kernel root installed by hand on 2026-10-21 (= sysextra.KERNEL_FALLBACK, persona.py /boot + dpkg status)
 sed -i 's/^kernel_version = .*/kernel_version = 6.1.0-46-amd64/; s/^kernel_build_string = .*/kernel_build_string = #1 SMP PREEMPT_DYNAMIC Debian 6.1.172-1 (2026-10-08)/' etc/cowrie.cfg
+install -o cowrie -g cowrie -m 644 patches/r12_network.py src/cowrie/commands/r12_network.py && { grep -q '"r12_network"' src/cowrie/commands/__init__.py || sed -i 's/^    "netfw",/    "r12_network",  # lab realism patch r12 network+timing\n    "netfw",/' src/cowrie/commands/__init__.py; }  # round 12: network + timing
+sudo -u cowrie cowrie-env/bin/python patches/r12_usertools.py  # round 12 USER-TOOLS: --help/--version texts, passwd/useradd/adduser/chpasswd, uname -p/-i, ssh/scp (installs itself after netfw)
 [ -f src/cowrie/commands/top.py ] && install -o cowrie -g cowrie -m 644 patches/top.py src/cowrie/commands/top.py
-sudo -u cowrie env PYTHONPATH=src cowrie-env/bin/python -c "import cowrie.shell.honeypot, cowrie.shell.protocol, cowrie.commands.base, cowrie.commands.coreutils_extra, cowrie.commands.netfw, cowrie.commands.fsview, cowrie.commands.shellbits, cowrie.commands.fmtcmds, cowrie.commands.sysextra, cowrie.commands.dfmount, cowrie.commands.sudofix, cowrie.commands.fileident, cowrie.commands.mawk, cowrie.commands.textfix, cowrie.commands.binstubs, cowrie.commands.devices, cowrie.commands.killfix, cowrie.commands.persist, cowrie.commands.pyeval, cowrie.commands.perleval, cowrie.commands.pyperl, cowrie.commands.r8cmds, cowrie.commands.vstream, cowrie.commands.pystd_r11, cowrie.shell.hh_shell, cowrie.shell.hh_r9, cowrie.commands.which, cowrie.commands.ps; print('imports ok')"
+install -o cowrie -g cowrie -m 644 patches/r12_proc.py patches/r12_ca.json.gz src/cowrie/commands/ && { grep -q '"r12_proc"' src/cowrie/commands/__init__.py || sed -i 's/^    "netfw",/    "r12_proc",  # lab realism patch r12 proc+sys+hardware\n    "netfw",/' src/cowrie/commands/__init__.py; }  # round 12: /proc, /sys, hardware (E2.1.Micro)
+install -o cowrie -g cowrie -m 644 patches/r12_elf.py src/cowrie/commands/r12_elf.py && { grep -q '"r12_elf"' src/cowrie/commands/__init__.py || sed -i 's/^    "netfw",/    "r12_elf",  # lab realism patch r12b: exec of write-only x86 ELFs read statically\n    "netfw",/' src/cowrie/commands/__init__.py; }  # round 12b: hello-world ELF check (live alert 12-10)
+sudo -u cowrie env PYTHONPATH=src cowrie-env/bin/python -c "import cowrie.shell.honeypot, cowrie.shell.protocol, cowrie.commands.base, cowrie.commands.coreutils_extra, cowrie.commands.netfw, cowrie.commands.fsview, cowrie.commands.shellbits, cowrie.commands.fmtcmds, cowrie.commands.sysextra, cowrie.commands.dfmount, cowrie.commands.sudofix, cowrie.commands.fileident, cowrie.commands.mawk, cowrie.commands.textfix, cowrie.commands.binstubs, cowrie.commands.devices, cowrie.commands.killfix, cowrie.commands.persist, cowrie.commands.pyeval, cowrie.commands.perleval, cowrie.commands.pyperl, cowrie.commands.r8cmds, cowrie.commands.vstream, cowrie.commands.pystd_r11, cowrie.commands.r12_coreutils_shell, cowrie.shell.hh_shell, cowrie.shell.hh_r9, cowrie.commands.which, cowrie.commands.ps; print('imports ok')"
 systemctl restart cowrie
 sleep 6
 systemctl is-active cowrie
