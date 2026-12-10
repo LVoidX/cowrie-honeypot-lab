@@ -195,6 +195,14 @@ DEV_NUMBERS = {
     "null": (1, 3), "zero": (1, 5), "full": (1, 7), "random": (1, 8), "urandom": (1, 9), "kmsg": (1, 11), "mem": (1, 1),
     "tty": (5, 0), "console": (5, 1), "ptmx": (5, 2), "tty0": (4, 0), "tty1": (4, 1), "ttyS0": (4, 64), "sda": (8, 0),
     "sda1": (8, 1), "sda15": (8, 15), "fuse": (10, 229), "loop-control": (10, 237), "rtc0": (252, 0),
+    "sda14": (8, 14), "sdb": (8, 16), "sdb1": (8, 17), "autofs": (10, 235), "btrfs-control": (10, 234),
+    "cpu_dma_latency": (10, 124), "cuse": (10, 203), "hpet": (10, 228), "hwrng": (10, 183), "control": (10, 236),
+    "tun": (10, 200), "port": (1, 4), "ppp": (108, 0), "psaux": (10, 1), "snapshot": (10, 231), "uhid": (10, 239),
+    "uinput": (10, 223), "userfaultfd": (10, 126), "vga_arbiter": (10, 127), "sg0": (21, 0), "sg1": (21, 1),
+    "event0": (13, 64), "event1": (13, 65), "mice": (13, 63), "vcs": (7, 0), "vcsa": (7, 128), "vcsu": (7, 64),
+    **{f"tty{i}": (4, i) for i in range(64)}, **{f"ttyS{i}": (4, 64 + i) for i in range(4)},
+    **{f"vcs{i}": (7, i) for i in range(1, 7)}, **{f"vcsa{i}": (7, 128 + i) for i in range(1, 7)},
+    **{f"vcsu{i}": (7, 64 + i) for i in range(1, 7)}, **{f"loop{i}": (7, i) for i in range(8)},
 }
 SHELL_SPECIAL = set(" !\"$&()*;<>[\\^`|?{}")
 

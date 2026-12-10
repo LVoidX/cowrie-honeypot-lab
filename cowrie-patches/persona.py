@@ -465,3 +465,53 @@ for disk, major_minor, sectors, parts in (("sda", (8, 0), 104857600, [(1, 262144
 # stock Cowrie left vda/vdb (virtio, contradicts sda) and ram*/nbd* (modules not loaded on a Debian cloud image)
 _sb = node("/sys/block")
 _sb[A_CONTENTS][:] = [c for c in _sb[A_CONTENTS] if c[A_NAME] in ("sda", "sdb") or re.fullmatch(r"loop[0-7]", c[A_NAME])]
+
+# /dev (2026-12-10): stock Cowrie had 15 entries; a Debian 12 KVM guest has ~150. `ls /dev` is a classic check.
+# (major, minor) also has to be in fmtcmds.DEV_NUMBERS for `ls -l` to print it.
+T_BLK, T_CHR = 3, 4
+_dev = node("/dev")
+def _devnode(name, kind, mode, gid=0):
+    path = "/dev/" + name
+    d = mkdir(os.path.dirname(path), t=BOOT) if "/" in name else _dev
+    base = os.path.basename(path)
+    d[A_CONTENTS][:] = [c for c in d[A_CONTENTS] if c[A_NAME] != base]
+    d[A_CONTENTS].append([base, T_BLK if kind == "b" else T_CHR, 0, gid, 0,
+                          (stat.S_IFBLK if kind == "b" else stat.S_IFCHR) | mode, BOOT, None, None, None])
+TTY, DISK, KMEM, DIALOUT = 5, 6, 15, 20
+for n, k, m, g in [("autofs", "c", 0o644, 0), ("btrfs-control", "c", 0o600, 0), ("console", "c", 0o600, 0),
+                   ("cpu_dma_latency", "c", 0o600, 0), ("cuse", "c", 0o600, 0), ("full", "c", 0o666, 0),
+                   ("fuse", "c", 0o666, 0), ("hpet", "c", 0o600, 0), ("hwrng", "c", 0o600, 0), ("kmsg", "c", 0o644, 0),
+                   ("loop-control", "c", 0o660, DISK), ("mem", "c", 0o640, KMEM), ("mapper/control", "c", 0o600, 0),
+                   ("net/tun", "c", 0o666, 0), ("null", "c", 0o666, 0), ("port", "c", 0o640, KMEM),
+                   ("ppp", "c", 0o600, 0), ("psaux", "c", 0o600, 0), ("ptmx", "c", 0o666, TTY),
+                   ("random", "c", 0o666, 0), ("rtc0", "c", 0o600, 0), ("snapshot", "c", 0o660, DISK),
+                   ("tty", "c", 0o666, TTY), ("uhid", "c", 0o600, 0), ("uinput", "c", 0o600, 0),
+                   ("urandom", "c", 0o666, 0), ("userfaultfd", "c", 0o600, 0), ("vga_arbiter", "c", 0o600, 0),
+                   ("zero", "c", 0o666, 0), ("sg0", "c", 0o660, DISK), ("sg1", "c", 0o660, DISK),
+                   ("input/event0", "c", 0o660, 0), ("input/event1", "c", 0o660, 0), ("input/mice", "c", 0o660, 0),
+                   ("vcs", "c", 0o660, TTY), ("vcsa", "c", 0o660, TTY), ("vcsu", "c", 0o660, TTY),
+                   ("sda", "b", 0o660, DISK), ("sda1", "b", 0o660, DISK), ("sda14", "b", 0o660, DISK),
+                   ("sda15", "b", 0o660, DISK), ("sdb", "b", 0o660, DISK), ("sdb1", "b", 0o660, DISK)]:
+    _devnode(n, k, m, g)
+for i in range(64):
+    _devnode(f"tty{i}", "c", 0o620, TTY)
+for i in range(4):
+    _devnode(f"ttyS{i}", "c", 0o660, DIALOUT)
+for i in range(1, 7):
+    _devnode(f"vcs{i}", "c", 0o660, TTY); _devnode(f"vcsa{i}", "c", 0o660, TTY); _devnode(f"vcsu{i}", "c", 0o660, TTY)
+for i in range(8):
+    _devnode(f"loop{i}", "b", 0o660, DISK)
+link("/dev/rtc", "rtc0", t=BOOT)
+link("/dev/log", "/run/systemd/journal/dev-log", t=BOOT)
+link("/dev/initctl", "/run/initctl", t=BOOT)
+mkdir("/dev/hugepages", t=BOOT)
+for part, uuid, label in (("sda1", "9c2e7b41-3f6a-4d8e-a1b5-60d4f2c8e7a3", None), ("sda15", "5D2E-8B4A", "UEFI"),
+                          ("sdb1", "4e7a1c93-b2d5-4a6f-8e10-c3f9d7a2b541", "backup")):
+    link(f"/dev/disk/by-uuid/{uuid}", f"../../{part}", t=BOOT)
+    if label:
+        link(f"/dev/disk/by-label/{label}", f"../../{part}", t=BOOT)
+for i, dev in enumerate(("sda", "sdb")):
+    link(f"/dev/disk/by-path/pci-0000:00:04.0-scsi-0:0:{i}:0", f"../../{dev}", t=BOOT)
+    link(f"/dev/block/8:{16 * i}", f"../{dev}", t=BOOT)
+for p, mn in (("sda1", 1), ("sda14", 14), ("sda15", 15), ("sdb1", 17)):
+    link(f"/dev/block/8:{mn}", f"../{p}", t=BOOT)

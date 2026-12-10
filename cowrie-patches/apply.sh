@@ -83,7 +83,8 @@ sudo -u cowrie cowrie-env/bin/python patches/perms.py
 sudo -u cowrie cowrie-env/bin/python patches/cut_chars.py
 sudo -u cowrie cowrie-env/bin/python patches/proc_dynamic.py  # /proc/self + /proc/$$ + session pids, kernel/random/boot_id
 sudo -u cowrie cowrie-env/bin/python patches/grep_fix.py  # GNU grep 3.8 clone (-v/-n/-o/-r/-A.., BRE/ERE), egrep/fgrep/rgrep
-for m in shellbits fmtcmds sysextra dfmount sudofix; do
+sudo -u cowrie cowrie-env/bin/python patches/relink.py  # relative symlinks (mkfs.ext4 -> mke2fs) resolve
+for m in shellbits fmtcmds sysextra dfmount sudofix binstubs; do  # binstubs: every /usr/bin + /usr/sbin program
   install -o cowrie -g cowrie -m 644 patches/$m.py src/cowrie/commands/$m.py
   grep -q "\"$m\"" src/cowrie/commands/__init__.py ||     sed -i "s/^    \"netfw\",/    \"$m\",  # lab realism patch
     \"netfw\",/" src/cowrie/commands/__init__.py
@@ -104,7 +105,7 @@ PY
 # config: own process list (realism/processes.json) + fixed boot date 2026-10-21 03:12 UTC
 grep -q '^processes = ' etc/cowrie.cfg || sed -i 's|^\[shell\]$|[shell]\nprocesses = /home/cowrie/cowrie/realism/processes.json|' etc/cowrie.cfg
 grep -q '^boot_epoch = ' etc/cowrie.cfg || sed -i 's|^\[honeypot\]$|[honeypot]\nboot_epoch = 1792552320|' etc/cowrie.cfg
-sudo -u cowrie env PYTHONPATH=src cowrie-env/bin/python -c "import cowrie.shell.honeypot, cowrie.shell.protocol, cowrie.commands.base, cowrie.commands.coreutils_extra, cowrie.commands.netfw, cowrie.commands.shellbits, cowrie.commands.fmtcmds, cowrie.commands.sysextra, cowrie.commands.dfmount, cowrie.commands.sudofix, cowrie.commands.which, cowrie.commands.ps; print('imports ok')"
+sudo -u cowrie env PYTHONPATH=src cowrie-env/bin/python -c "import cowrie.shell.honeypot, cowrie.shell.protocol, cowrie.commands.base, cowrie.commands.coreutils_extra, cowrie.commands.netfw, cowrie.commands.shellbits, cowrie.commands.fmtcmds, cowrie.commands.sysextra, cowrie.commands.dfmount, cowrie.commands.sudofix, cowrie.commands.binstubs, cowrie.commands.which, cowrie.commands.ps; print('imports ok')"
 systemctl restart cowrie
 sleep 6
 systemctl is-active cowrie
