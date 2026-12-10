@@ -10,7 +10,7 @@
 [    0.000000] BIOS-e820: [mem 0x00000000fed1c000-0x00000000fed1ffff] reserved
 [    0.000000] BIOS-e820: [mem 0x00000000feffc000-0x00000000feffffff] reserved
 [    0.000000] BIOS-e820: [mem 0x00000000fffc0000-0x00000000ffffffff] reserved
-[    0.000000] BIOS-e820: [mem 0x0000000100000000-0x000000010fffffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000100000000-0x000000017fffffff] usable
 [    0.000000] NX (Execute Disable) protection: active
 [    0.000000] SMBIOS 2.8 present.
 [    0.000000] DMI: QEMU Standard PC (Q35 + ICH9, 2009), BIOS 1.16.2-debian-1.16.2-1 04/01/2014
@@ -18,24 +18,29 @@
 [    0.000000] kvm-clock: Using msrs 4b564d01 and 4b564d00
 [    0.000001] kvm-clock: using sched offset of 6120577311 cycles
 [    0.000004] clocksource: kvm-clock: mask: 0xffffffffffffffff max_cycles: 0x1cd42e4dffb, max_idle_ns: 881590591483 ns
-[    0.004215] tsc: Detected 2294.684 MHz processor
+[    0.004215] tsc: Detected 2399.998 MHz processor
 [    0.012507] ACPI: Early table checksum verification disabled
 [    0.012566] ACPI: RSDP 0x00000000000F5A50 000014 (v00 BOCHS )
 [    0.012681] ACPI: MCFG 0x000000007FFE2384 00003C (v01 BOCHS  BXPC     00000001 BXPC 00000001)
-[    0.019310] Memory: 3978312K/4193772K available (14342K kernel code, 2331K rwdata, 9056K rodata, 2796K init, 17384K bss, 215200K reserved, 0K cma-reserved)
+[    0.019310] Memory: 4014852K/4193772K available (14342K kernel code, 2331K rwdata, 9056K rodata, 2796K init, 17384K bss, 178660K reserved, 0K cma-reserved)
 [    0.021904] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1
 [    0.034112] smp: Bringing up secondary CPUs ...
 [    0.034871] x86: Booting SMP configuration:
 [    0.034873] .... node  #0, CPUs:      #1
 [    0.035920] smp: Brought up 1 node, 2 CPUs
 [    0.035922] smpboot: Max logical packages: 2
-[    0.035924] smpboot: Total of 2 processors activated (9178.73 BogoMIPS)
+[    0.035924] smpboot: Total of 2 processors activated (9599.99 BogoMIPS)
 [    0.209554] PCI: MMCONFIG for domain 0000 [bus 00-ff] at [mem 0xb0000000-0xbfffffff] (base 0xb0000000)
 [    0.229871] PCI: Using configuration type 1 for base access
 [    0.301446] pci 0000:00:1f.0: quirk: [io  0x0600-0x067f] claimed by ICH6 ACPI/GPIO/TCO
 [    0.388217] clocksource: Switched to clocksource kvm-clock
+[    0.475318] Freeing initrd memory: 33612K
 [    0.512003] Freeing unused kernel image (initmem) memory: 2796K
-[    0.512780] Run /init as init process
+[    0.512211] Write protecting the kernel read-only data: 26624k
+[    0.512894] Freeing unused kernel image (text/rodata gap) memory: 2040K
+[    0.513233] Freeing unused kernel image (rodata/data gap) memory: 1184K
+[    0.548127] x86/mm: Checked W+X mappings: passed, no W+X pages found.
+[    0.548141] Run /init as init process
 [    0.719832] ahci 0000:00:1f.2: AHCI 0001.0000 32 slots 2 ports 1.5 Gbps 0x3 impl SATA mode
 [    0.721106] scsi host0: ahci
 [    0.721561] scsi host1: ahci

@@ -1100,6 +1100,19 @@ class Interp:
             raise PerlExit(130)
         if self.steps > MAX_STEPS:
             self.sleep(10 ** 8)
+        if self.steps % 1500 == 0:  # round 10: give the reactor thread the GIL every ~40 ms (no convoy)
+            w = self.__dict__.get("_y_worker")
+            if w is None:
+                import threading as _th
+                w = self.__dict__["_y_worker"] = _th.current_thread() is not _th.main_thread()
+            if w:
+                t = time.perf_counter()
+                y = self.__dict__.get("_y_at")
+                if y is None:
+                    self.__dict__["_y_at"] = t
+                elif t - y > 0.04:
+                    time.sleep(0.008)
+                    self.__dict__["_y_at"] = time.perf_counter()
 
     def sleep(self, s):
         try:

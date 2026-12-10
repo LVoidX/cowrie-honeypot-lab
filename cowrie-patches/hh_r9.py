@@ -679,8 +679,26 @@ def run_for_arith(sh, node: ForArith) -> None:
         sh.last_exit_code = 1
         sh._advance()
         return
-    sh._loop_depth += 1
     state = {"n": 0, "status": 0}
+
+    def slow_from(where, idx, status) -> None:  # round 10: hh_r10's fast loop hands the rest back here
+        state["status"] = status
+        state["n"] = 1
+        if where == "cond":
+            test()
+        elif where == "step":
+            step()
+        else:
+            sh.cmdpending[0:0] = [*node.body[idx:], sh._loop_body_end(step)]
+            sh._advance()
+
+    try:
+        from cowrie.shell import hh_r10
+        if hh_r10.fast_for_arith(sh, node, slow_from):
+            return
+    except Exception:
+        pass
+    sh._loop_depth += 1
 
     def test() -> None:
         if state["n"]:
@@ -751,9 +769,15 @@ def _fmt_time(fmt: str, real: float, user: float, sys_: float) -> str:
     return "".join(out)
 
 
-def _time_values(elapsed: float, inner) -> tuple[float, float, float]:
+def _time_values(elapsed: float, inner, sh=None, c0=None) -> tuple[float, float, float]:
     if inner is None:
         return 0.0, 0.0, 0.0
+    if sh is not None and c0 is not None:  # round 10: the session's CPU counters (hh_r10), shared with `times`
+        try:
+            from cowrie.shell import hh_r10
+            return hh_r10.time_values(sh, max(elapsed, random.uniform(0.0008, 0.0035)), c0)
+        except Exception:
+            pass
     real = max(elapsed, random.uniform(0.0008, 0.0035))
     busy = min(real, random.uniform(0.0004, 0.0021) + min(real, 0.05) * 0.04)
     user = round(busy * random.uniform(0.15, 0.6), 3)
@@ -766,9 +790,14 @@ def _time_values(elapsed: float, inner) -> tuple[float, float, float]:
 def run_time(sh, node: TimeClause) -> None:
     from cowrie.shell.honeypot import _Continuation
     t0 = time.time()
+    try:
+        from cowrie.shell import hh_r10
+        c0 = hh_r10.totals(sh.protocol)
+    except Exception:
+        c0 = None
 
     def report() -> None:
-        real, user, sys_ = _time_values(time.time() - t0, node.inner)
+        real, user, sys_ = _time_values(time.time() - t0, node.inner, sh, c0)
         tf = sh.environ.get("TIMEFORMAT")
         if node.posix:
             fmt = "real %2R\nuser %2U\nsys %2S"
@@ -841,6 +870,12 @@ def on_statement(sh, command) -> bool:
         return False
     if isinstance(command, TimeClause):
         _with_redirs(sh, command, lambda: run_time(sh, command))
+        return True
+    if isinstance(command, ArithCmd) and getattr(sh, "hh_dash", False):  # round 10: dash runs ((..)) as a command
+        w = command.expr.split()
+        sh._write_shell_error(f"{sh.name}: {sh.current_line}: {w[0] if w else '('}: not found\n".encode())
+        sh.last_exit_code = 127
+        sh._advance()
         return True
     if isinstance(command, ArithCmd):
         _with_redirs(sh, command, lambda: run_arith_cmd(sh, command))

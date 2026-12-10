@@ -133,7 +133,22 @@ def _boot(cmd: HoneyPotCommand) -> float:
     return float(cmd.protocol.boot_time())
 
 
+def _pd():
+    """cowrie.shell.procdyn (round 10: shared live-session registry), or None."""
+    try:
+        from cowrie.shell import procdyn
+        return procdyn
+    except Exception:
+        return None
+
+
 def _session_tty(cmd: HoneyPotCommand) -> str:
+    pd = _pd()
+    if pd is not None:
+        try:
+            return pd.tty_of(cmd.protocol)  # round 10: lowest free pts/N at login, shared by every session
+        except Exception:
+            pass
     term = getattr(cmd.protocol, "terminal", None)
     return "pts/0" if getattr(term, "has_pty", True) else "notty"
 
@@ -605,6 +620,8 @@ class Command_ls(HoneyPotCommand):
         else:
             e.blocks = math.ceil(e.size / 4096) * 4
         e.dev = DEV_NUMBERS.get(posixpath.basename(path), (0, 0)) if typ in "bc" else None
+        if typ == "c" and posixpath.dirname(path) == "/dev/pts" and posixpath.basename(path).isdigit():
+            e.dev = (136, int(posixpath.basename(path)))  # UNIX98 pty slaves (round 10)
         return e
 
     # ---------------------------------------------------------------- formatting pieces
@@ -1258,16 +1275,27 @@ def _build_procs(cmd: HoneyPotCommand, self_args: str) -> tuple[list, dict]:
     luid = int(getattr(cmd.protocol.user, "uid", cmd.user.get("uid", 0)))
     lt = _login_time(cmd)
     pty = getattr(getattr(cmd.protocol, "terminal", None), "has_pty", True)
-    tty = "pts/0" if pty else "?"
+    tty = _session_tty(cmd) if pty else "?"
+    if tty == "notty":
+        tty, pty = "?", False
     base = dict(start=lt)
     priv = lp - 6
+    pd = _pd()
+    um = lp - 4
+    try:
+        um = pd.user_manager_pid(cmd.protocol, luid, lp) if pd else lp - 4
+    except Exception:
+        pass
     procs.append(_proc(pid=priv, ppid=listener or 1, user="root", uid=0, stat="Ss", vsz=16644, rss=10688, args=f"sshd: {login_user} [priv]",
                        comm="sshd", mem=10688 / MEM_TOTAL_KB * 100, pgid=listener or 1, sid=listener or 1, **base))
-    procs.append(_proc(pid=lp - 4, ppid=1, user=login_user, uid=luid, stat="Ss", vsz=20188, rss=9884, args="/lib/systemd/systemd --user",
-                       comm="systemd", mem=9884 / MEM_TOTAL_KB * 100, pgid=lp - 4, sid=lp - 4, **base))
-    procs.append(_proc(pid=lp - 3, ppid=lp - 4, user=login_user, uid=luid, stat="S", vsz=21128, rss=1964, args="(sd-pam)",
-                       comm="(sd-pam)", mem=1964 / MEM_TOTAL_KB * 100, pgid=lp - 4, sid=lp - 4, **base))
-    procs.append(_proc(pid=lp, ppid=priv, user=login_user, uid=luid, stat="S", vsz=16984, rss=6812, args=f"sshd: {login_user}@{'pts/0' if pty else 'notty'}",
+    umt = lt
+    if um != lp - 4 and pd is not None:
+        umt = min([x["t"] for x in pd.sessions() if x["uid"] == luid] + [lt])
+    procs.append(_proc(pid=um, ppid=1, user=login_user, uid=luid, stat="Ss", vsz=20188, rss=9884, args="/lib/systemd/systemd --user",
+                       comm="systemd", mem=9884 / MEM_TOTAL_KB * 100, pgid=um, sid=um, start=umt))
+    procs.append(_proc(pid=um + 1, ppid=um, user=login_user, uid=luid, stat="S", vsz=21128, rss=1964, args="(sd-pam)",
+                       comm="(sd-pam)", mem=1964 / MEM_TOTAL_KB * 100, pgid=um, sid=um, start=umt))
+    procs.append(_proc(pid=lp, ppid=priv, user=login_user, uid=luid, stat="S", vsz=16984, rss=6812, args=f"sshd: {login_user}@{tty if pty else 'notty'}",
                        comm="sshd", mem=6812 / MEM_TOTAL_KB * 100, pgid=listener or 1, sid=listener or 1, **base))
     shells = [s for s in getattr(cmd.protocol, "cmdstack", []) if hasattr(s, "queue_line")]
     seen: set = set()
@@ -1292,6 +1320,20 @@ def _build_procs(cmd: HoneyPotCommand, self_args: str) -> tuple[list, dict]:
                vsz=11088, rss=4352, tty=tty, args=self_args, comm="ps", mem=4352 / MEM_TOTAL_KB * 100, pgid=cmd.pid,
                sid=first_shell or cmd.pid, tpgid=cmd.pid if pty else -1, start=now)
     procs.append(me)
+    if pd is not None:  # round 10: this session's background jobs + every other live login (sshd, -bash, its command)
+        have = {x["pid"] for x in procs}
+        try:
+            extra = pd.bg_procs(cmd.protocol, now) + pd.other_procs(cmd.protocol, now)
+        except Exception:
+            extra = []
+        keys = ("pid", "ppid", "user", "uid", "stat", "vsz", "rss", "tty", "start", "args", "comm", "pgid", "sid", "tpgid", "nlwp")
+        for r in extra:
+            if r["pid"] in have:
+                continue
+            have.add(r["pid"])
+            el = max(0.0, now - float(r["start"]))
+            busy = 0.0004 if r["comm"] in ("sleep", "sshd", "bash", "systemd", "(sd-pam)") else 0.003
+            procs.append(_proc(**{k: r[k] for k in keys}, time=int(el * busy), mem=r["rss"] / MEM_TOTAL_KB * 100))
     procs.sort(key=lambda p: p["pid"])
     return procs, me
 
@@ -1610,13 +1652,13 @@ class Command_ps(HoneyPotCommand):
             elif unix_fmt == "F":
                 ks = ["uidname", "pid", "ppid", "c", "sz", "rss", "psr", "stime", "tty", "time", "cmd"]
             elif unix_fmt == "l":
-                ks = ["f", "s", "uid", "pid", "ppid", "c", "pri", "ni", "addr", "sz", "wchan", "tty", "time", "cmd"]
+                ks = ["f", "s", "uid", "pid", "ppid", "c", "pri", "ni", "addr", "sz", "wchan", "tty", "time", "ucmd"]
             elif unix_fmt == "j":
-                ks = ["pid", "pgid", "sid", "tty", "time", "cmd"]
+                ks = ["pid", "pgid", "sid", "tty", "time", "ucmd"]
             elif (bsd_a or bsd_x or forest) and not unix_style:
                 ks = ["pid", "tty", "stat", "bsdtime", "args"]
-            else:
-                ks = ["pid", "tty", "time", "cmd"]
+            else:  # procps default "pid,tname,time,ucmd": `bash`, not `-bash` (that is -f / args)
+                ks = ["pid", "tty", "time", "ucmd"]
             if bsd_fmt:
                 pass
             cols = [(k, None) for k in ks]
@@ -2190,6 +2232,60 @@ for _p in ("/usr/bin/", "/bin/", ""):
 
 
 # ------------------------------------------------------------------------------------------ uptime / w / who / users
+def _ival7(t: float) -> str:
+    """procps 4 w.c print_time_ival7."""
+    if t < 0:
+        return "   ?   "
+    if t >= 48 * 3600:
+        return f" {int(t // 86400):2d}days"
+    if t >= 3600:
+        return f" {int(t // 3600):2d}:{int(t // 60) % 60:02d}h"
+    if t > 60:
+        return f" {int(t // 60):2d}:{int(t) % 60:02d}m"
+    return f" {int(t):2d}.{int(t * 100) % 100:02d}s"
+
+
+def _live(cmd: HoneyPotCommand, prog: str = "w") -> list:
+    """utmp USER_PROCESS entries = every live login with a pty (round 10: shared registry), pts order."""
+    me = cmd.protocol
+    now = time.time()
+    pd = _pd()
+    rows = []
+    for s in (pd.sessions() if pd is not None else []):
+        q = s["ref"]()
+        if q is None or s["pts"] is None:
+            continue
+        mine = q is me
+        stack = list(getattr(q, "cmdstack", None) or [])
+        top = stack[-1] if stack else None
+        if mine:
+            what = " ".join([prog] + list(cmd.args))
+        elif top is not None and not hasattr(top, "queue_line"):
+            try:
+                from cowrie.shell import procfs
+                what = " ".join(procfs.process_argv(top))
+            except Exception:
+                what = str(getattr(top, "comm", "") or "-bash")
+        else:
+            what = "-bash"
+        age = max(0.0, now - s["t"])
+        rows.append(dict(user=s["user"], tty=f"pts/{s['pts']}", ip=pd.shown_ip(s, me), t=s["t"],
+                         pid=int(getattr(q, "login_pid", 0) or 0),
+                         idle=0.0 if mine else max(0.0, now - pd.last_input(q)), what=what, mine=mine,
+                         jcpu=0.01 + min(age / 900.0, 4.0) * 0.01, n=s["pts"]))
+    if not any(r["mine"] for r in rows):
+        tty = _session_tty(cmd)
+        if tty != "notty":
+            lt = _login_time(cmd)
+            rows.append(dict(user=_login_user(cmd), tty=tty, ip=_client_ip(cmd), t=lt,
+                             pid=int(getattr(me, "login_pid", 0) or 0), idle=0.0,
+                             what=" ".join([prog] + list(cmd.args)), mine=True,
+                             jcpu=0.01 + min(max(0.0, now - lt) / 900.0, 4.0) * 0.01,
+                             n=int(tty.split("/")[1]) if "/" in tty else 0))
+    rows.sort(key=lambda r: r["n"])
+    return rows
+
+
 def _loadavg(now: float) -> tuple:
     r = random.Random(int(now // 60))
     a = round(r.uniform(0.0, 0.07), 2)
@@ -2212,7 +2308,8 @@ def _uptime_line(cmd: HoneyPotCommand) -> str:
     else:
         upstr = f"{m} min"
     la = _loadavg(now)
-    return (f" {t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d} up {upstr},  1 user,  "
+    nu = len(_live(cmd))
+    return (f" {t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d} up {upstr},  {nu} user{'' if nu == 1 else 's'},  "
             f"load average: {la[0]:.2f}, {la[1]:.2f}, {la[2]:.2f}\n")
 
 
@@ -2267,18 +2364,15 @@ class Command_w(HoneyPotCommand):
                 self.write("USER     TTY      FROM              IDLE WHAT\n")
             else:
                 self.write("USER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT\n")
-        if names and user not in names:
-            return
-        age = max(0.0, time.time() - _login_time(self))
-        jcpu = 0.01 + min(age / 900.0, 4.0) * 0.01
-        frm = _client_ip(self)[:16]
-        tty = _session_tty(self)
-        if tty == "notty":
-            return
-        if short:
-            self.write(f"{user:<8.8} {tty:<8} {frm:<16}  0.00s w\n")
-        else:
-            self.write(f"{user:<8.8} {tty:<8} {frm:<16} {_hm(_login_time(self)):<8} {'0.00s':>5}  {jcpu:4.2f}s  0.00s w\n")
+        for r in _live(self):
+            if names and r["user"] not in names:
+                continue
+            frm = r["ip"][:16]
+            if short:
+                self.write(f"{r['user']:<8.8} {r['tty']:<8} {frm:<16}{_ival7(r['idle'])} {r['what']}\n")
+            else:
+                self.write(f"{r['user']:<8.8} {r['tty']:<8} {frm:<16} {_hm(r['t']):<7}{_ival7(r['idle'])}"
+                           f"{_ival7(r['jcpu'])}{_ival7(0.0)} {r['what']}\n")
 
 
 class Command_who(HoneyPotCommand):
@@ -2304,19 +2398,18 @@ class Command_who(HoneyPotCommand):
                 runlvl |= "r" in a
                 if "a" in a:
                     boot = idle = runlvl = True
-        user = _login_user(self)
-        tty = _session_tty(self)
-        lt = _login_time(self)
-        t = time.localtime(lt)
-        ts = f"{t.tm_year:04d}-{t.tm_mon:02d}-{t.tm_mday:02d} {t.tm_hour:02d}:{t.tm_min:02d}"
+        live = _live(self)
+        if mine:
+            live = [r for r in live if r["mine"]]
         bt = time.localtime(_boot(self))
         bs = f"{bt.tm_year:04d}-{bt.tm_mon:02d}-{bt.tm_mday:02d} {bt.tm_hour:02d}:{bt.tm_min:02d}"
         if quick:
-            self.write(f"{user}\n# users=1\n")
+            self.write(" ".join(r["user"] for r in live) + f"\n# users={len(live)}\n")
             return
         out = []
         if heading:
-            out.append("NAME     LINE         TIME             COMMENT" + ("" if not idle else ""))
+            out.append("NAME     LINE         TIME             IDLE          PID COMMENT" if idle else
+                       "NAME     LINE         TIME             COMMENT")
         if boot or runlvl:
             if boot:
                 out.append(f"{'':<8} {'system boot':<12} {bs}")
@@ -2325,19 +2418,28 @@ class Command_who(HoneyPotCommand):
         if boot and not (idle or mine) and not runlvl:
             self.write("".join(o + "\n" for o in out))
             return
-        if tty != "notty":
-            frm = f" ({_client_ip(self)})"
+        for r in live:
+            t = time.localtime(r["t"])
+            ts = f"{t.tm_year:04d}-{t.tm_mon:02d}-{t.tm_mday:02d} {t.tm_hour:02d}:{t.tm_min:02d}"
+            frm = f" ({r['ip']})"
             if idle:
-                out.append(f"{user:<8.8} {tty:<12} {ts} {'.':>5} {self.protocol.login_pid:>10}{frm}")
+                if r["idle"] < 60:
+                    it = "."
+                elif r["idle"] < 86400:
+                    it = f"{int(r['idle'] // 3600):02d}:{int(r['idle'] // 60) % 60:02d}"
+                else:
+                    it = "old"
+                out.append(f"{r['user']:<8.8} {r['tty']:<12} {ts} {it:>5} {r['pid']:>10}{frm}")
             else:
-                out.append(f"{user:<8.8} {tty:<12} {ts}{frm}")
+                out.append(f"{r['user']:<8.8} {r['tty']:<12} {ts}{frm}")
         self.write("".join(o + "\n" for o in out))
 
 
 class Command_users(HoneyPotCommand):
     def call(self) -> None:
-        if _session_tty(self) != "notty":
-            self.write(_login_user(self) + "\n")
+        names = sorted(r["user"] for r in _live(self))
+        if names:
+            self.write(" ".join(names) + "\n")
 
 
 for _p in ("/usr/bin/", "/bin/", ""):

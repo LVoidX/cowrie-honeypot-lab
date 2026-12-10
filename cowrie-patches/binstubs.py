@@ -3004,7 +3004,7 @@ class Command_loginctl(B):
         sid = self.session_id()
         login = self.login_name()
         luid = 0 if login == "root" else next((int(r[2]) for r in self.passwd_rows() if r[0] == login), 1000)
-        tty = "pts/0" if self.has_pty else ""
+        tty = self.my_tty() if self.has_pty else ""
         leg = "--no-legend" in self.args
         if verb in ("list-sessions", "sessions"):
             if not leg:
@@ -3106,6 +3106,75 @@ class Command_localectl(B):
 
 reg(Command_localectl, "localectl")
 
+CLOUD_VCN = "vcn03170937"  # = persona.py round 10 (resolv.conf, /etc/cloud/cloud.cfg.d/90-oci.cfg, cloud-init.log)
+CLOUD_DOM = f"sub03170937.{CLOUD_VCN}.oraclevcn.com"
+
+
+class Command_cloud_init(B):
+    """cloud-init 22.4.2 (Debian genericcloud image, Oracle datasource): status/--version/-h; the rest needs root."""
+    cmd_name = "cloud-init"
+
+    def run(self):
+        a = list(self.args)
+        if not a or a[0] in ("-h", "--help"):
+            self.write("usage: /usr/bin/cloud-init [-h] [--version] [--file FILES] [--debug] [--force]\n"
+                       "                           {init,modules,single,query,dhclient-hook,features,analyze,devel,"
+                       "collect-logs,clean,status,schema} ...\n")
+            if not a:
+                self.errorWrite("/usr/bin/cloud-init: error: the following arguments are required: subcommand\n")
+                self.exit_code = 2
+            return
+        if a[0] in ("-v", "--version"):
+            self.write("/usr/bin/cloud-init 22.4.2\n")
+            return
+        if a[0] == "status":
+            b0 = float(self.protocol.boot_time()) if hasattr(self.protocol, "boot_time") else time.time() - self.protocol.uptime()
+            if "--long" in a or "-l" in a:
+                self.write("status: done\nboot_status_code: enabled-by-generator\n"
+                           f"last_update: {time.strftime('%a, %d %b %Y %H:%M:%S +0000', time.gmtime(b0 + 15))}\n"
+                           "detail:\nDataSourceOracle\n")
+            else:
+                self.write("status: done\n")
+            return
+        if a[0] == "query" and not self.is_root:
+            self.errorWrite("Unable to read instance data; PermissionError: [Errno 13] Permission denied: "
+                            "'/run/cloud-init/instance-data-sensitive.json'\n")
+            self.exit_code = 1
+            return
+        if a[0] in ("features",):
+            self.write("NETWORK_CONFIG_V1_SCOPED_IPV6\n")
+            return
+        if a[0] in ("init", "modules", "single", "clean", "collect-logs") and not self.is_root:
+            self.errorWrite("Traceback (most recent call last):\n  File \"/usr/bin/cloud-init\", line 33, in <module>\n"
+                            "    sys.exit(load_entry_point('cloud-init==22.4.2', 'console_scripts', 'cloud-init')())\n"
+                            "PermissionError: [Errno 13] Permission denied: '/var/lib/cloud/data/status.json'\n")
+            self.exit_code = 1
+            return
+        if a[0] not in ("query", "analyze", "devel", "schema", "dhclient-hook", "init", "modules", "single", "clean",
+                        "collect-logs"):
+            self.errorWrite(f"usage: /usr/bin/cloud-init [-h] [--version] [--file FILES] [--debug] [--force]\n"
+                            f"/usr/bin/cloud-init: error: argument subcommand: invalid choice: '{a[0]}'\n")
+            self.exit_code = 2
+            return
+        self.exit_code = 0
+
+
+class Command_cloud_id(B):
+    cmd_name = "cloud-id"
+
+    def run(self):
+        if "-l" in self.args or "--long" in self.args:
+            self.write("oracle\tOracle\n")
+        elif "-j" in self.args or "--json" in self.args:
+            self.write('{\n "cloud_id": "oracle",\n "cloud_name": "oracle",\n "platform": "oracle",\n'
+                       ' "region": "eu-amsterdam-1",\n "subplatform": "metadata (http://169.254.169.254/opc/v2/)"\n}\n')
+        else:
+            self.write("oracle\n")
+
+
+reg(Command_cloud_init, "cloud-init")
+reg(Command_cloud_id, "cloud-id")
+
 
 class Command_networkctl(B):
     cmd_name = "networkctl"
@@ -3118,9 +3187,12 @@ class Command_networkctl(B):
             self.write("IDX LINK TYPE     OPERATIONAL SETUP     \n  1 lo   loopback carrier     unmanaged\n"
                        "  2 eth0 ether    routable    configured\n\n2 links listed.\n")
         elif verb == "status":
+            b = [int(x, 16) for x in self.mac().split(":")]
+            ll = str(ipaddress.IPv6Address(bytes([0xfe, 0x80] + [0] * 6 + [b[0] ^ 2, b[1], b[2], 0xff, 0xfe, b[3], b[4], b[5]])))
             self.write("●        State: routable                         \n  Online state: online                           \n"
-                       "       Address: 10.0.3.23 on eth0\n                fe80::17ff:fe00:4b52 on eth0\n"
-                       "       Gateway: 10.0.3.1 on eth0\n           DNS: 169.254.169.254\n")
+                       f"       Address: {self.ipaddr()} on eth0\n                {ll} on eth0\n"
+                       f"       Gateway: {self.gateway()} on eth0\n           DNS: 169.254.169.254\n"
+                       f"Search Domains: {CLOUD_DOM} {CLOUD_VCN}.oraclevcn.com\n")
         elif verb == "lldp":
             self.write("LINK CHASSIS ID SYSTEM NAME CAPS PORT ID PORT DESCRIPTION\n\n0 neighbors listed.\n")
         elif verb in ("reload", "reconfigure", "up", "down", "renew", "forcerenew", "delete"):
@@ -3235,7 +3307,7 @@ class Command_busctl(B):
                 self.errorWrite("Too few parameters.\n" if verb != "status" else "")
                 self.exit_code = 1 if verb != "status" else 0
                 if verb == "status":
-                    self.write(f"PID={self.pid}\nPPID={self.ppid}\nTTY=pts/0\nUID={self.uid}\nEUID={self.uid}\n")
+                    self.write(f"PID={self.pid}\nPPID={self.ppid}\nTTY={self.my_tty()}\nUID={self.uid}\nEUID={self.uid}\n")
         else:
             self.errorWrite(f"Unknown command verb '{verb}'.\n")
             self.exit_code = 1
@@ -3711,7 +3783,7 @@ class Command_pinky(B):
         when = time.strftime("%Y-%m-%d %H:%M", time.gmtime(self.login_start - 30))
         ip = str(getattr(self.protocol, "clientIP", ""))
         self.write("Login    Name                 TTY      Idle   When             Where\n")
-        self.write(f"{login:<8} {gecos[:19]:<19}  pts/0           {when} {ip}\n")
+        self.write(f"{login:<8} {gecos[:19]:<19}  {self.my_tty():<15} {when} {ip}\n")
 
 
 reg(Command_pinky, "pinky")
@@ -3774,7 +3846,7 @@ class Command_wall(B):
             return
         out = "\r\n"
         if not nobanner:
-            out += (f"Broadcast message from {self.username}@{self.host} (pts/0) "
+            out += (f"Broadcast message from {self.username}@{self.host} ({self.my_tty()}) "
                     f"({time.strftime('%a %b %e %H:%M:%S %Y', time.gmtime())}):\r\n\r\n")
         out += msg.replace("\n", "\r\n") + "\r\n"
         try:
@@ -3830,7 +3902,7 @@ class Command_script(B):
                 return
             rows, cols = term_size(self)
             self.put_file(lp, (f"Script started on {time.strftime('%Y-%m-%d %H:%M:%S+00:00', time.gmtime())} "
-                               f"[TERM=\"{self.environ.get('TERM', 'xterm')}\" TTY=\"/dev/pts/0\" COLUMNS=\"{cols}\" LINES=\"{rows}\"]\n").encode())
+                               f"[TERM=\"{self.environ.get('TERM', 'xterm')}\" TTY=\"/dev/{self.my_tty()}\" COLUMNS=\"{cols}\" LINES=\"{rows}\"]\n").encode())
         if not quiet:
             self.write(f"Script started, output log file is '{log}'.\n")
         if cmdtext:

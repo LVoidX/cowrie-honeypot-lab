@@ -206,6 +206,15 @@ for _n, _d, _e in [
     ("systemd-user-sessions.service", "Permit User Sessions", "static"),
 ]:
     _u(_n, _d, sub="exited", enabled=_e, preset="enabled" if _e == "enabled" else "-", at=5, oneshot=True)
+# round 10: cloud-init (debian genericcloud image, Oracle datasource) ran its four stages this boot
+for _n, _d, _at in [("cloud-init-local.service", "Initial cloud-init job (pre-networking)", 6),
+                    ("cloud-init.service", "Initial cloud-init job (metadata service crawler)", 7),
+                    ("cloud-config.service", "Apply the settings specified in cloud-config", 11),
+                    ("cloud-final.service", "Execute cloud user/final scripts", 14)]:
+    _u(_n, _d, sub="exited", enabled="enabled", preset="enabled", at=_at, oneshot=True, path=_SYS + _n,
+       exec_start="/usr/bin/cloud-init " + {"cloud-init-local.service": "init --local", "cloud-init.service": "init",
+                                            "cloud-config.service": "modules --mode=config",
+                                            "cloud-final.service": "modules --mode=final"}[_n])
 _u("user-runtime-dir@{uid}.service", "User Runtime Directory /run/user/{uid}", sub="exited", at=0, oneshot=True,
    path=_SYS + "user-runtime-dir@.service", dynamic="uid", docs=["man:user@.service(5)"])
 # --- backup job: borg-check (weekly Sun 05:00, last run ok); add further backup units the same way ---
@@ -377,6 +386,8 @@ bash|5.2.15-2+b2|amd64|GNU Bourne Again SHell
 borgbackup|1.2.4-1|amd64|deduplicating and compressing backup program
 bsdutils|1:2.38.1-5+deb12u1|amd64|basic utilities from 4.4BSD-Lite
 ca-certificates|20230311|all|Common CA certificates
+cloud-guest-utils|0.33-1|all|cloud guest utilities
+cloud-init|22.4.2-1+deb12u1|all|initialization and customization tool for cloud instances
 coreutils|9.1-1|amd64|GNU core utilities
 cron|3.0pl1-162|amd64|process scheduling daemon
 cron-daemon-common|3.0pl1-162|all|process scheduling daemon's configuration files
@@ -416,8 +427,8 @@ libbz2-1.0:amd64|1.0.8-5+b1|amd64|high-quality block-sorting file compressor lib
 libc-bin|2.36-9+deb12u4|amd64|GNU C Library: Binaries
 libc6:amd64|2.36-9+deb12u4|amd64|GNU C Library: Shared libraries
 libcap-ng0:amd64|0.8.3-1+b3|amd64|alternate POSIX capabilities library
-libcap2:amd64|1:2.66-4|amd64|POSIX 1003.1e capabilities (library)
 libcap2-bin|1:2.66-4|amd64|POSIX 1003.1e capabilities (utilities)
+libcap2:amd64|1:2.66-4|amd64|POSIX 1003.1e capabilities (library)
 libcbor0.8:amd64|0.8.0-2+b1|amd64|library for parsing and generating CBOR (RFC 7049)
 libcom-err2:amd64|1.47.0-2|amd64|common error description library
 libcrypt1:amd64|1:4.4.33-2|amd64|libcrypt shared library
@@ -458,8 +469,8 @@ libnettle8:amd64|3.8.1-2|amd64|low level cryptographic library (symmetric and on
 libnghttp2-14:amd64|1.52.0-1+deb12u1|amd64|library implementing HTTP/2 protocol (shared library)
 libnsl2:amd64|1.3.0-2|amd64|Public client interface for NIS(YP) and NIS+
 libp11-kit0:amd64|0.24.1-2|amd64|library for loading and coordinating access to PKCS#11 modules - runtime
-libpam-modules:amd64|1.5.2-6+deb12u1|amd64|Pluggable Authentication Modules for PAM
 libpam-modules-bin|1.5.2-6+deb12u1|amd64|Pluggable Authentication Modules for PAM - helper binaries
+libpam-modules:amd64|1.5.2-6+deb12u1|amd64|Pluggable Authentication Modules for PAM
 libpam-runtime|1.5.2-6+deb12u1|all|Runtime support for the PAM library
 libpam-systemd:amd64|252.22-1~deb12u1|amd64|system and service manager - PAM module
 libpam0g:amd64|1.5.2-6+deb12u1|amd64|Pluggable Authentication Modules library
@@ -686,7 +697,7 @@ KERNEL_LOG = [
     (0.000000, "BIOS-e820: [mem 0x00000000fed1c000-0x00000000fed1ffff] reserved"),
     (0.000000, "BIOS-e820: [mem 0x00000000feffc000-0x00000000feffffff] reserved"),
     (0.000000, "BIOS-e820: [mem 0x00000000fffc0000-0x00000000ffffffff] reserved"),
-    (0.000000, "BIOS-e820: [mem 0x0000000100000000-0x000000010fffffff] usable"),
+    (0.000000, "BIOS-e820: [mem 0x0000000100000000-0x000000017fffffff] usable"),
     (0.000000, "NX (Execute Disable) protection: active"),
     (0.000000, "SMBIOS 2.8 present."),
     (0.000000, "DMI: QEMU Standard PC (Q35 + ICH9, 2009), BIOS 1.16.2-debian-1.16.2-1 04/01/2014"),
@@ -694,24 +705,29 @@ KERNEL_LOG = [
     (0.000000, "kvm-clock: Using msrs 4b564d01 and 4b564d00"),
     (0.000001, "kvm-clock: using sched offset of 6120577311 cycles"),
     (0.000004, "clocksource: kvm-clock: mask: 0xffffffffffffffff max_cycles: 0x1cd42e4dffb, max_idle_ns: 881590591483 ns"),
-    (0.004215, "tsc: Detected 2294.684 MHz processor"),
+    (0.004215, "tsc: Detected 2399.998 MHz processor"),
     (0.012507, "ACPI: Early table checksum verification disabled"),
     (0.012566, "ACPI: RSDP 0x00000000000F5A50 000014 (v00 BOCHS )"),
     (0.012681, "ACPI: MCFG 0x000000007FFE2384 00003C (v01 BOCHS  BXPC     00000001 BXPC 00000001)"),
-    (0.019310, "Memory: 3978312K/4193772K available (14342K kernel code, 2331K rwdata, 9056K rodata, 2796K init, 17384K bss, 215200K reserved, 0K cma-reserved)"),
+    (0.019310, "Memory: 4014852K/4193772K available (14342K kernel code, 2331K rwdata, 9056K rodata, 2796K init, 17384K bss, 178660K reserved, 0K cma-reserved)"),
     (0.021904, "SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1"),
     (0.034112, "smp: Bringing up secondary CPUs ..."),
     (0.034871, "x86: Booting SMP configuration:"),
     (0.034873, ".... node  #0, CPUs:      #1"),
     (0.035920, "smp: Brought up 1 node, 2 CPUs"),
     (0.035922, "smpboot: Max logical packages: 2"),
-    (0.035924, "smpboot: Total of 2 processors activated (9178.73 BogoMIPS)"),
+    (0.035924, "smpboot: Total of 2 processors activated (9599.99 BogoMIPS)"),
     (0.209554, "PCI: MMCONFIG for domain 0000 [bus 00-ff] at [mem 0xb0000000-0xbfffffff] (base 0xb0000000)"),
     (0.229871, "PCI: Using configuration type 1 for base access"),
     (0.301446, "pci 0000:00:1f.0: quirk: [io  0x0600-0x067f] claimed by ICH6 ACPI/GPIO/TCO"),
     (0.388217, "clocksource: Switched to clocksource kvm-clock"),
+    (0.475318, "Freeing initrd memory: 33612K"),
     (0.512003, "Freeing unused kernel image (initmem) memory: 2796K"),
-    (0.512780, "Run /init as init process"),
+    (0.512211, "Write protecting the kernel read-only data: 26624k"),
+    (0.512894, "Freeing unused kernel image (text/rodata gap) memory: 2040K"),
+    (0.513233, "Freeing unused kernel image (rodata/data gap) memory: 1184K"),
+    (0.548127, "x86/mm: Checked W+X mappings: passed, no W+X pages found."),
+    (0.548141, "Run /init as init process"),
     (0.719832, "ahci 0000:00:1f.2: AHCI 0001.0000 32 slots 2 ports 1.5 Gbps 0x3 impl SATA mode"),
     (0.721106, "scsi host0: ahci"),
     (0.721561, "scsi host1: ahci"),
@@ -1407,6 +1423,15 @@ def history(host: str, b0: float, now: float | None = None, _force: bool = False
     h = _H_CACHE.get(key)
     if h is not None:
         return h
+    # round 10 (audit-7 s.12 "channel closed by the server"): a question about the PAST (btmp.1 asks for the end of
+    # last month) is answered by any cached history that already reaches that far. Before, such a call built a
+    # shorter history in the background that then REPLACED the current one, so the next call rebuilt the whole
+    # history synchronously on the reactor: `ls -la /var/log` took 140 s / 55 s CPU and the session CPU limit
+    # closed the SSH channel.
+    if not _force:
+        cover = next((x for k, x in list(_H_CACHE.items()) if k[:2] == key[:2] and x.upto >= upto), None)
+        if cover is not None:
+            return cover
     old = None if _force else next((x for k, x in list(_H_CACHE.items()) if k[:2] == key[:2] and x.upto > now + 3600), None)
     if old is not None:
         if not _H_BUSY:
@@ -1641,11 +1666,14 @@ def _iso(s: str) -> float:
 
 
 def scan_logins() -> dict:
-    """session id -> {start, end, user, ip, port, pty} from var/log/cowrie/cowrie.json* (incremental, cheap)."""
-    with _LG_LOCK:
-        now = time.time()
-        if now - _LG["scanned"] < 1.0:
-            return _LG["sess"]
+    """session id -> {start, end, user, ip, port, pty} from var/log/cowrie/cowrie.json* (incremental, cheap).
+    round 10: never blocks the reactor - offsets are kept per inode (the midnight rotation renames the file, it is not
+    re-read), a backlog over 1 MB (first call after a restart) is parsed in a background thread while callers get
+    what is known so far, and a scan already running elsewhere is never waited for."""
+    now = time.time()
+    if now - _LG["scanned"] < 1.0 or not _LG_LOCK.acquire(blocking=False):
+        return _LG["sess"]
+    try:
         _LG["scanned"] = now
         d = CowrieConfig.get("honeypot", "log_path", fallback="var/log/cowrie")
         try:
@@ -1653,25 +1681,88 @@ def scan_logins() -> dict:
         except OSError:
             return _LG["sess"]
         names.sort(key=lambda n: (n == "cowrie.json", n))
-        sess, conn = _LG["sess"], _LG.setdefault("conn", {})
+        todo, backlog = [], 0
         for n in names:
             path = _os.path.join(d, n)
             try:
                 st = _os.stat(path)
             except OSError:
                 continue
-            prev = _LG["files"].get(n)
-            off = prev[1] if (prev and prev[0] == st.st_ino and prev[1] <= st.st_size) else 0
+            off = _LG["files"].get(st.st_ino, 0)
+            if off > st.st_size:
+                off = 0
             if off == st.st_size:
                 continue
+            todo.append((path, st.st_ino, off))
+            backlog += st.st_size - off
+        if not todo:
+            return _LG["sess"]
+        in_reactor = _threading.current_thread() is _threading.main_thread()
+        if in_reactor and backlog > (1 << 20):
+            if not _LG.get("bg"):
+                _LG["bg"] = True
+                _LG["scanned"] = 0.0
+                _threading.Thread(target=_scan_bg, name="hh-scan-logins", daemon=True).start()
+            return _LG["sess"]
+        for path, ino, off in todo:
+            _scan_file(path, ino, off, not in_reactor)
+        return _LG["sess"]
+    finally:
+        _LG_LOCK.release()
+
+
+def _scan_bg():
+    try:
+        _LG_bg_pass()
+    except Exception:
+        pass
+    finally:
+        _LG["bg"] = False
+
+
+def _LG_bg_pass():
+    # same as scan_logins' body, but from this thread (no backlog limit)
+    with _LG_LOCK:
+        d = CowrieConfig.get("honeypot", "log_path", fallback="var/log/cowrie")
+        try:
+            names = [n for n in _os.listdir(d) if n.startswith("cowrie.json")]
+        except OSError:
+            return
+        names.sort(key=lambda n: (n == "cowrie.json", n))
+        for n in names:
+            path = _os.path.join(d, n)
             try:
-                with open(path, "rb") as f:
-                    f.seek(off)
-                    data = f.read()
+                st = _os.stat(path)
             except OSError:
                 continue
+            off = _LG["files"].get(st.st_ino, 0)
+            if off > st.st_size:
+                off = 0
+            if off < st.st_size:
+                _scan_file(path, st.st_ino, off, True)
+        _LG["scanned"] = time.time()
+
+
+def _scan_file(path, ino, off, polite):
+    sess, conn = _LG["sess"], _LG.setdefault("conn", {})
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return
+    with f:
+        f.seek(off)
+        k = 0
+        while True:
+            data = f.read(4 << 20)
+            if not data:
+                break
             end = data.rfind(b"\n") + 1
-            _LG["files"][n] = (st.st_ino, off + end)
+            if end == 0:
+                if len(data) < (4 << 20):
+                    break
+                end = len(data)
+            f.seek(off + end)
+            off += end
             for line in data[:end].split(b"\n"):
                 if b'"cowrie.session.connect"' in line:
                     kind = 0
@@ -1683,6 +1774,9 @@ def scan_logins() -> dict:
                     kind = 3
                 else:
                     continue
+                k += 1
+                if polite and k % 2000 == 0:
+                    time.sleep(0.005)  # background thread: hand the GIL to the reactor now and then
                 try:
                     e = _json.loads(line)
                 except ValueError:
@@ -1711,7 +1805,13 @@ def scan_logins() -> dict:
                     rec["pty"] = True
             if len(conn) > 5000:
                 conn.clear()
-        return sess
+            _LG["files"][ino] = off
+        if len(sess) > 60000:  # bounded memory: keep the newest logins
+            for sid in sorted(sess, key=lambda x: sess[x]["start"])[:len(sess) - 50000]:
+                del sess[sid]
+
+
+reactor.callLater(3, scan_logins)  # warm the login index in the background after a restart
 
 
 def _my_logins(proto, before: float):
@@ -1796,21 +1896,49 @@ class Visit:
                    auth="password", fp="", bi=cur_bi, kind="cur", key=("cur",), down=False, sudo=[], cpu=0.0, pid=lp - 6)
         vis.append(cur)
         self.excl = {s["key"] for s in H.sessions if s["kind"] == "admin" and not s.get("down") and s["en"] > lt - 120}
-        sess = [s for s in H.sessions if s["key"] not in self.excl] + vis
-        # pts numbers: lowest free, this login keeps pts/0 (= fmtcmds' former _wtmp)
+        # round 10: live logins come from the shared registry (procdyn): own tty, the other visitors' ttys, and a
+        # foreign login's FROM via shown_ip (never another visitor's real address)
+        live, live_tty, my_tty = [], {}, None
+        try:
+            from cowrie.shell import procdyn as _pd
+            my_tty = _pd.tty_of(proto)
+            for ls in _pd.sessions():
+                q = ls["ref"]()
+                if q is None or q is proto:
+                    continue
+                hit = next((v for v in vis if v["kind"] == "real" and v["en"] is None and abs(v["st"] - ls["t"]) < 3), None)
+                tt = f"pts/{ls['pts']}" if ls["pts"] is not None else "notty"
+                if hit is not None:
+                    live_tty[hit["key"]] = tt
+                    continue
+                if ls["pts"] is None:
+                    continue
+                uid_, home_ = _UIDS.get(ls["user"], (ls["uid"], "/home/" + ls["user"]))
+                live.append(dict(st=ls["t"], en=None, user=ls["user"], uid=uid_, home=home_, host=_pd.shown_ip(ls, proto),
+                                 port=40000 + ls["seq"] % 25000, auth="password", fp="", bi=cur_bi, kind="live",
+                                 key=("live", ls["seq"]), down=False, sudo=[], pty=True, cpu=0.0,
+                                 pid=int(getattr(q, "login_pid", 0) or 0) or (H.place(ls["t"]) + 6)))
+                live_tty[("live", ls["seq"])] = tt
+        except Exception:
+            pass
+        sess = [s for s in H.sessions if s["key"] not in self.excl] + vis + live
+        # pts numbers: lowest free; ttys in use right now (registry) are never handed to history sessions
+        busy = {int(t[4:]) for t in list(live_tty.values()) + [my_tty or "pts/0"] if t.startswith("pts/")}
         tty = {}
         placed = []
-        for s in sorted([x for x in sess if x["kind"] not in ("borg", "cur") and x.get("pty", True)], key=lambda x: x["st"]):
+        for s in sorted([x for x in sess if x["kind"] not in ("borg", "cur", "live") and x.get("pty", True)
+                         and x["key"] not in live_tty], key=lambda x: x["st"]):
             e = _NS_END(s, now)
             used = {n for a, b, n in placed if a < e and b > s["st"]}
             if e > lt:
-                used.add(0)
+                used |= busy
             n = 0
             while n in used:
                 n += 1
             placed.append((s["st"], e, n))
             tty[s["key"]] = f"pts/{n}"
-        tty[("cur",)] = "pts/0" if self.pty else "notty"
+        tty.update(live_tty)
+        tty[("cur",)] = (my_tty or "pts/0") if self.pty else "notty"
         for s in vis:
             if not s.get("pty", True):
                 tty[s["key"]] = "notty"
@@ -1893,6 +2021,9 @@ class Visit:
         out = []
         for s in self.sessions:
             if s["kind"] == "borg":
+                continue
+            if s["kind"] == "live":
+                out.append((s["st"], None, s["user"], self.tty.get(s["key"], "pts/0"), s["host"], s["pid"]))
                 continue
             if s["kind"] == "cur":
                 if self.pty:
@@ -2328,51 +2459,7 @@ def _uptime(proto, now):
     return max(1.0, now - b0), b0
 
 
-def proc_loadavg(proto) -> bytes:
-    from cowrie.commands.fmtcmds import _loadavg
-    now = time.time()
-    a, b, c = _loadavg(now)
-    nj = len(running_jobs(proto, now))
-    last = int(getattr(proto, "last_pid", 0) or 0)
-    return f"{a:.2f} {b:.2f} {c:.2f} {1 + nj}/{118 + 3 * nj} {last}\n".encode()
-
-
-def proc_stat(proto) -> bytes:
-    now = time.time()
-    up, b0 = _uptime(proto, now)
-    host = _host_boot(proto)[0]
-    H = history(host, b0, now)
-    try:
-        rate = H.place(now)
-    except Exception:
-        rate = 455 + int(up * PID_RATE)
-    procs = shift_pid(proto, rate, now) - 1 + int(up / 3.1)  # forks incl. threads
-    lines = []
-    tot = [0] * 10
-    cpus = []
-    for c in range(2):
-        r = random.Random(f"{host}:cpu{c}")
-        j = up * 100
-        user, nice, sys_ = j * r.uniform(0.006, 0.009), j * 0.00002, j * r.uniform(0.004, 0.006)
-        iow, irq, soft, steal = j * 0.0011, 0.0, j * r.uniform(0.0004, 0.0007), j * 0.0009
-        idle = j - user - nice - sys_ - iow - soft - steal
-        v = [int(x) for x in (user, nice, sys_, idle, iow, irq, soft, steal, 0, 0)]
-        cpus.append(v)
-        tot = [a + b for a, b in zip(tot, v)]
-    lines.append("cpu  " + " ".join(map(str, tot)))
-    for c, v in enumerate(cpus):
-        lines.append(f"cpu{c} " + " ".join(map(str, v)))
-    intr = int(up * 211.7)
-    lines.append(f"intr {intr} 9 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 " + " ".join(["0"] * 30))
-    lines.append(f"ctxt {int(up * 388.3)}")
-    lines.append(f"btime {int(b0)}")
-    lines.append(f"processes {procs}")
-    lines.append(f"procs_running {1 + len(running_jobs(proto, now))}")
-    lines.append("procs_blocked 0")
-    sirq = [int(up * x) for x in (0.0, 61.2, 2.1, 48.9, 7.3, 0.0, 0.0, 33.8, 0.0, 0.0, 47.6)]
-    sirq[0] = sum(sirq)
-    lines.append("softirq " + " ".join(map(str, sirq)))
-    return ("\n".join(lines) + "\n").encode()
+# round 10: /proc/loadavg and /proc/stat are served by procdyn (proc_dynamic.R10_FILES); the old models are gone.
 
 
 def _hexip(ip: str, port: int) -> str:
@@ -2829,6 +2916,14 @@ class Base(HoneyPotCommand):
     # ---- network facts shared by ip / ss / lsof --------------------------------------------------
     def ipaddr(self) -> str:
         return getattr(self.protocol, "kippoIP", None) or "10.0.3.15"
+
+    def my_tty(self) -> str:
+        """This login's tty from the shared session registry ("pts/N" or "notty"), = ps/who/w/SSH_TTY."""
+        try:
+            from cowrie.shell import procdyn as _pd
+            return _pd.tty_of(self.protocol)
+        except Exception:
+            return "pts/0"
 
     def gateway(self) -> str:
         return self.ipaddr().rsplit(".", 1)[0] + ".1"
@@ -3963,14 +4058,15 @@ class Command_journalctl(SystemUnits):
             self.errorWrite("--since= must be before --until=.\n")
             self.exit_code = 1
             return
+        own_only = False
         if not self.can_read_journal and not user_j:
+            # round 10: like systemd 252, a user outside adm/systemd-journal gets the hint and then the entries of
+            # their own user journal (user-<uid>.journal exists once they have logged in), not an error
             if not quiet:
                 self.errorWrite("Hint: You are currently not seeing messages from other users and the system.\n"
                                 "      Users in groups 'adm', 'systemd-journal' can see all messages.\n"
                                 "      Pass -q to turn off this notice.\n")
-            self.errorWrite("No journal files were opened due to insufficient permissions.\n")
-            self.exit_code = 1
-            return
+            own_only = True
         v = visit(self.protocol)
         bl = v.H.boots
         ev = v.events()
@@ -3994,6 +4090,9 @@ class Command_journalctl(SystemUnits):
             lo = _bisect.bisect_left(v.times, bs - 0.5)
             hi = len(ev) if idx == len(bl) - 1 else _bisect.bisect_left(v.times, bl[idx + 1][0] - 0.5)
             ev = ev[lo:hi]
+        if own_only:  # after the boot slice (that bisects v.times, which indexes the full list)
+            _want = f"user@{self.uid}.service"
+            ev = [e for e in ev if e[J_UNIT] == _want and e[J_PID] != 1]
         if since is not None:
             ev = ev[_bisect.bisect_left([e[J_T] for e in ev], since):]
         if until is not None:
@@ -5386,9 +5485,10 @@ class Command_stat(Base):
         try:
             from cowrie.commands.dfmount import statfs
             s = statfs(p, self.user if isinstance(self.user, dict) else {}, self.host)
-        except Exception:
-            s = {"fsid": _md5('fsid' + self.host)[:16], "namelen": 255, "type": "ext2/ext3", "bsize": 4096,
-                 "blocks": 12174923, "bfree": 11293794, "bavail": 10750000, "files": 3268608, "ffree": 3171196}
+        except Exception:  # round 10: no invented numbers; dfmount is the only source (df -B4096 = stat -f)
+            self.errorWrite(f"stat: cannot read file system information for '{nm}': No such file or directory\n")
+            self.exit_code = 1
+            return
         fmt = getattr(self, "_fsfmt", None)
         if fmt is not None:
             rep = {"n": nm, "i": s["fsid"], "l": str(s["namelen"]), "t": f"{s.get('magic', 0):x}", "T": s["type"],
@@ -5783,6 +5883,17 @@ class Command_seq(Base):
             return
         dec = max((len(x.split(".")[1].split("e")[0]) if "." in x else 0) for x in a if x is not None)
         isint = dec == 0
+        if isint and not fmt and all(v == int(v) and abs(v) < 2 ** 53 for v in (first, inc, last)):
+            # round 10: integer fast path (seq 1 200000 was 1.2 s of CPU in the loop below; this is ~20 ms)
+            f0, i0, l0 = int(first), int(inc), int(last)
+            rng = range(f0, l0 + (1 if i0 > 0 else -1), i0)[:2000001]
+            strs = list(map(str, rng))
+            if equal:
+                w = max((len(x) for x in strs), default=0)
+                strs = [x.zfill(w) for x in strs]
+            if strs:
+                self.write(sep.join(strs) + "\n")
+            return
         out = []
         n = 0
         cur = first
@@ -5865,8 +5976,76 @@ class Command_timeout(Base):
 _reg(Command_timeout, "timeout")
 
 
+_DNS_NAME = re.compile(r"(?=.{1,253}\.?$)([A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\.?")
+
+
+def _ahost_rows(db, addr, canon):
+    """getent ahosts/ahostsv4: one line per socket type, the canonical name only on the first."""
+    return [f"{addr:<15} {'STREAM':<6} {canon}", f"{addr:<15} {'DGRAM':<6} ", f"{addr:<15} {'RAW':<6} "]
+
+
+def _dns_lookup(name, db):
+    """Runs in a thread: the host's resolver (= the VCN resolver the fake resolv.conf names)."""
+    import socket
+    out = {"canon": name.rstrip("."), "v4": [], "v6": []}
+    for fam, key in ((socket.AF_INET, "v4"), (socket.AF_INET6, "v6")):
+        if key == "v6" and db == "ahostsv4":
+            continue
+        try:
+            for f_, _t, _p, cn, sa in socket.getaddrinfo(name, None, fam, socket.SOCK_STREAM, 0, socket.AI_CANONNAME):
+                if cn and key == "v4":
+                    out["canon"] = cn
+                elif cn and not out["v4"]:
+                    out["canon"] = cn
+                if sa[0] not in out[key]:
+                    out[key].append(sa[0])
+        except (OSError, UnicodeError):
+            pass
+    return out
+
+
 class Command_getent(Base):
     cmd_name = "getent"
+
+    def _dns(self, db, res, dns):
+        from twisted.internet import threads
+
+        state = {"left": len(dns), "done": False}
+
+        def fin():
+            if state["done"]:
+                return
+            state["done"] = True
+            for i, _k in dns:
+                if res[i] is None:
+                    self.exit_code = 2
+            try:
+                self.write("".join(r + "\n" for rr in res if rr for r in rr))
+            finally:
+                self.exit()
+
+        def got(r, i, k):
+            if r["v4"] or r["v6"]:
+                canon = r["canon"]
+                if db == "hosts":  # gethostbyname2(AF_INET6) first, then AF_INET (glibc getent)
+                    names = canon + ("" if canon == k.rstrip(".") else " " + k.rstrip("."))
+                    res[i] = [f"{a:<15} {names}" for a in (r["v6"] or r["v4"])]
+                else:  # no global IPv6 here: RFC 6724 puts the IPv4 addresses first
+                    rows = []
+                    for a in r["v4"] + ([] if db == "ahostsv4" else r["v6"]):
+                        rows += _ahost_rows(db, a, "")
+                    if rows:
+                        rows[0] = rows[0].rstrip() + " " + canon
+                    res[i] = rows
+            state["left"] -= 1
+            if state["left"] <= 0:
+                fin()
+
+        for i, k in dns:
+            d = threads.deferToThread(_dns_lookup, k, db)
+            d.addCallbacks(lambda r, i=i, k=k: got(r, i, k), lambda f, i=i, k=k: got({"v4": [], "v6": []}, i, k))
+        reactor.callLater(8, fin)
+        return True
     SERV = [("ssh", 22, "tcp"), ("rsync", 873, "tcp"), ("domain", 53, "tcp"), ("domain", 53, "udp"), ("http", 80, "tcp"),
             ("https", 443, "tcp"), ("smtp", 25, "tcp"), ("ntp", 123, "udp"), ("ftp", 21, "tcp"), ("telnet", 23, "tcp"),
             ("mysql", 3306, "tcp"), ("postgresql", 5432, "tcp"), ("imap2", 143, "tcp"), ("pop3", 110, "tcp")]
@@ -5908,7 +6087,7 @@ class Command_getent(Base):
                 return f"{addr:<15} " + " ".join(names)
 
             if keys:
-                res = []
+                res, dns = [], []
                 for k in keys:
                     hit = None
                     if re.match(r"^[0-9.]+$", k) or ":" in k:
@@ -5921,10 +6100,16 @@ class Command_getent(Base):
                         if hit is None and k == self.host:
                             hit = (ip, [self.host])
                     if hit is None:
-                        self.exit_code = 2
+                        if _DNS_NAME.fullmatch(k) and not k.endswith((".local", ".internal", ".lan")):
+                            dns.append((len(res), k))  # round 10: files miss -> the VCN resolver (dns in nsswitch)
+                            res.append(None)
+                        else:
+                            self.exit_code = 2
                     else:
-                        res.append(row(*hit))
-                self.write("".join(r + "\n" for r in res))
+                        res.append([row(*hit)] if db == "hosts" else _ahost_rows(db, hit[0], hit[1][0]))
+                if dns:
+                    return self._dns(db, res, dns)
+                self.write("".join(r + "\n" for rr in res if rr for r in rr))
                 return
             self.write("".join(row(a, n) + "\n" for a, n in ents if not (v4 and ":" in a)))
             return
@@ -6667,20 +6852,20 @@ class Command_lscpu(Base):
         n = d["_n"]
         model = d.get("model name", "Intel(R) Xeon(R) CPU E5-2673 v4 @ 2.30GHz")
         flags = d.get("flags", "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx lm constant_tsc rep_good nopl xtopology cpuid pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm")
-        mhz = d.get("cpu MHz", "2294.686")
+        mhz = d.get("cpu MHz", "2399.998")
         cache = d.get("cache size", "40960 KB")
-        csz = int(re.match(r"\d+", cache).group(0)) if re.match(r"\d+", cache) else 40960
+        csz = int(re.match(r"\d+", cache).group(0)) if re.match(r"\d+", cache) else 35840
         lst = "0" if n == 1 else f"0-{n - 1}"
         rows = [("Architecture:", "x86_64"), ("CPU op-mode(s):", "32-bit, 64-bit"), ("Address sizes:", "40 bits physical, 48 bits virtual"),
                 ("Byte Order:", "Little Endian"), ("CPU(s):", str(n)), ("On-line CPU(s) list:", lst),
                 ("Vendor ID:", d.get("vendor_id", "GenuineIntel")), ("Model name:", model),
                 ("CPU family:", d.get("cpu family", "6")), ("Model:", d.get("model", "79")),
                 ("Thread(s) per core:", "1"), ("Core(s) per socket:", str(n)), ("Socket(s):", "1"),
-                ("Stepping:", d.get("stepping", "1")), ("BogoMIPS:", d.get("bogomips", "4589.37")), ("Flags:", flags),
+                ("Stepping:", d.get("stepping", "1")), ("BogoMIPS:", d.get("bogomips", "4799.99")), ("Flags:", flags),
                 ("Hypervisor vendor:", "KVM"), ("Virtualization type:", "full"),
                 ("L1d cache:", f"{32 * n} KiB ({n} instance{'s' if n > 1 else ''})"),
                 ("L1i cache:", f"{32 * n} KiB ({n} instance{'s' if n > 1 else ''})"),
-                ("L2 cache:", f"{4096 * n} KiB ({n} instance{'s' if n > 1 else ''})"),
+                ("L2 cache:", f"{256 * n} KiB ({n} instance{'s' if n > 1 else ''})"),
                 ("L3 cache:", f"{csz // 1024} MiB (1 instance)"), ("NUMA node(s):", "1"), ("NUMA node0 CPU(s):", lst),
                 ("Vulnerability Itlb multihit:", "KVM: Mitigation: VMX unsupported"), ("Vulnerability L1tf:", "Mitigation; PTE Inversion"),
                 ("Vulnerability Mds:", "Mitigation; Clear CPU buffers; SMT Host state unknown"),
@@ -6840,7 +7025,11 @@ class Command_tty(Base):
             self.write("not a tty\n")
             self.exit_code = 1
             return
-        self.write("/dev/pts/0\n")  # = ps/w/who/SSH_TTY/proc fd (every session is pts/0 here)
+        try:
+            from cowrie.shell import procdyn as _pd
+            self.write(f"/dev/{_pd.tty_of(self.protocol)}\n")  # = ps/w/who/SSH_TTY (shared session registry)
+        except Exception:
+            self.write("/dev/pts/0\n")
 
 
 _reg(Command_tty, "tty")
@@ -7403,3 +7592,33 @@ _reg(Command_gunzip, "gunzip")
 _reg(Command_zcat, "zcat")
 
 _threading.Thread(target=_prewarm, name="sysextra-history", daemon=True).start()
+
+
+# round 10 (audit-7 s.12): `ls /var/log` took 14 s because the listing looks /var/log up dozens of times and every
+# lookup regenerated wtmp/btmp/btmp.1/rsyncd.log (~0.2 s per pass). The bytes only change when the box's history
+# does, so one pass is reused for 2 s per session (procdyn.var_log is looked up as a module global at call time).
+def _memo_var_log():
+    try:
+        from cowrie.shell import procdyn as _pd
+    except Exception:
+        return
+    orig = getattr(_pd, "var_log", None)
+    if orig is None or getattr(orig, "_r10_memo", False):
+        return
+    cache: dict = {}
+
+    def var_log(p, name, now):
+        key = (id(p), name)
+        hit = cache.get(key)
+        if hit is not None and 0 <= now - hit[0] < 2.0 and hit[1] is p:
+            return hit[2]
+        r = orig(p, name, now)
+        if len(cache) > 400:
+            cache.clear()
+        cache[key] = (now, p, r)
+        return r
+    var_log._r10_memo = True
+    _pd.var_log = var_log
+
+
+_memo_var_log()

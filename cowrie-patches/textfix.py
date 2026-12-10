@@ -482,8 +482,13 @@ class Command_date(HoneyPotCommand):
             c = m.group(1)
             if c == "s":
                 return str(int(t.timestamp()))
-            if c == "N":
-                return f"{t.microsecond * 1000:09d}"
+            if c.endswith("N") and c[:-1].lstrip("-_0^#").isdigit() or c in ("N", "-N", "_N", "0N", "^N", "#N"):
+                ns = getattr(self, "_hh_ns", None)  # round 10: real nanoseconds when t is "now"
+                if ns is None or t.microsecond != ns // 1000:
+                    ns = t.microsecond * 1000
+                w = c[:-1].lstrip("-_0^#")
+                digits = f"{ns:09d}"
+                return digits[:int(w)] if w and int(w) < 9 else digits
             if c == ":z":
                 return "+00:00"
             if c == "::z":
@@ -494,7 +499,7 @@ class Command_date(HoneyPotCommand):
                 return "%%"
             return "%" + c
 
-        f2 = re.sub(r"%(::z|:z|[-_0^#]?[A-Za-z%])", conv, f)
+        f2 = re.sub(r"%(::z|:z|[-_0^#]?\d*N|[-_0^#]?[A-Za-z%])", conv, f)
         try:
             return t.strftime(f2)
         except ValueError:
@@ -516,7 +521,10 @@ class Command_date(HoneyPotCommand):
             self.errorWrite(_gnu_err(self, e))
             self.exit_code = 1
             return
-        now = _dt.datetime.now(_dt.timezone.utc)
+        _ns = time.time_ns()  # round 10: %N shows real nanoseconds
+        self._hh_ns = _ns % 1_000_000_000
+        now = _dt.datetime.fromtimestamp(_ns // 1_000_000_000, _dt.timezone.utc).replace(
+            microsecond=(_ns % 1_000_000_000) // 1000)
         t = now
         out_fmt = None
         setting = None
@@ -551,6 +559,13 @@ class Command_date(HoneyPotCommand):
                     self.exit_code = 1
                     return
                 t = _dt.datetime.fromtimestamp(float(n[F.A_CTIME] or 0), _dt.timezone.utc)
+                try:  # round 10: the file's own mtime nanoseconds (fsview, same as stat/ls --full-time)
+                    from cowrie.commands import fsview as _fv
+                    _m = _fv.times(self.fs, path, n)["m"]
+                    t = _dt.datetime.fromtimestamp(_m[0], _dt.timezone.utc).replace(microsecond=_m[1] // 1000)
+                    self._hh_ns = _m[1]
+                except Exception:
+                    pass
             elif k in ("-R", "--rfc-email", "--rfc-2822"):
                 out_fmt = "%a, %d %b %Y %H:%M:%S +0000"
             elif k in ("-I", "--iso-8601"):

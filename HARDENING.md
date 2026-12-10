@@ -177,3 +177,19 @@ Three parallel agents (shell / filesystem / logs+system), each with its own file
   sets var/lib/cowrie/own-cutoff; sysextra hides our own logins before that cutoff. Run it before every blind audit.
 - known limits: coproc has no real pipes; sparse indexed arrays; `select`/`read -n 1` wait for a whole line; sudofix
   `du` counts dirs as 4096; sysextra caps segment reads at 2 MB.
+
+## Round 10: blind audit #7 (2026-12-10 evening, fingerprinting prompt, verdict 97% honeypot)
+- shell: GNU `env` (-i/-u/A=1 cmd; only exported vars reach children), `sh`/`dash` = real dash mode (no BASH_VERSION,
+  dash error wording, no [[/arrays/$'..'/<( )/brace expansion, echo interprets escapes), loops on a fast path + the
+  shell yields to Twisted every 40 ms (sessions never block each other), `time`/`times` CPU accounting tracks work,
+  `hash` only for PATH lookups, real nanoseconds in `date +%N`, per-session fd/job registry (hh_r10.session_state).
+- /proc + fs: GNU df 9.1 (all options, never-round free space, = stat -f = os.statvfs), e820 map adds up to MemTotal,
+  /proc/stat measured-looking + consistent with /proc/uptime, loadavg thread count follows activity, ld.so runs
+  programs + contiguous ASLR-randomised `ldd`, `/proc/$$/fd` + `ps --ppid` show fds and background jobs, shared live
+  session registry (lowest free pts/N; tty/who/w/users/ls /dev/pts/ps/last agree across concurrent logins; another
+  visitor's IP is shown as a stand-in admin address, never the real one), /run populated.
+- python/system: full Linux `time` module, real-looking ctypes (CDLL(None).getpid()), resource/signal/threading/...,
+  fast pure loops (2M-iteration sum 0.18 s, never host eval/exec, 20 s CPU cap, yields to the reactor), cloud-init
+  identity for a debian-12-genericcloud image on OCI (resolv.conf 169.254.169.254 + oraclevcn search, /var/lib/cloud,
+  cloud-init logs/units), getent hosts/ahosts, journalctl as non-adm = own journal + Hint, `seq` fast, login scan no
+  longer blocks, canary surroundings de-staged (tokens unchanged, visitorlog trail untouched).

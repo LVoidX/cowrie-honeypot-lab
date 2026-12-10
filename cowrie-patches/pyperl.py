@@ -25,7 +25,8 @@ from cowrie.shell import fs as F
 
 commands: dict = {}
 
-PE.MAX_STEPS = 400_000  # a micro VM: past this a pure-python loop "hangs" (waits for ^C) instead of burning CPU
+PE.MAX_STEPS = 200_000_000  # round 10: loops are fast now; PE.MAX_CPU (20 s of worker CPU) is the real bound,
+# past it a pure-python loop "hangs" (waits for ^C) instead of burning CPU
 MAX_WORKERS = 24
 OUT_CAP = 2 << 20
 _workers = threading.BoundedSemaphore(MAX_WORKERS)
@@ -220,7 +221,37 @@ class Host:
             return (80, 24)
 
     def disk_usage(self, p):
-        return {"total": 50620403712, "used": 9218494464, "free": 38792679424}
+        """shutil.disk_usage: the same statfs as df / stat -f (dfmount)."""
+        v = self.statvfs(p)
+        return {"total": v["blocks"] * v["bsize"], "used": (v["blocks"] - v["bfree"]) * v["bsize"],
+                "free": v["bavail"] * v["bsize"]}
+
+    def statvfs(self, p):
+        ap = self._abs(p)
+        r = self.r(self._r_statvfs, ap)
+        if isinstance(r, int):
+            raise self.mkerr(r, p)
+        return r
+
+    def _r_statvfs(self, ap):
+        e = self._r_reach(ap)
+        if e:
+            return e
+        try:
+            if self.cmd.protocol.fs.getfile(ap, follow_symlinks=True) is None:
+                return 2
+        except Exception:
+            return 2
+        from cowrie.commands.dfmount import statfs
+        u = self.cmd.user if isinstance(getattr(self.cmd, "user", None), dict) else {}
+        return statfs(ap, u, self.cmd.host)
+
+    def tty(self):
+        try:
+            from cowrie.shell import procdyn as _pd
+            return _pd.tty_path(self.cmd.protocol) or "/dev/pts/0"
+        except Exception:
+            return "/dev/pts/0"
 
     # ---- processes
     def which(self, c):

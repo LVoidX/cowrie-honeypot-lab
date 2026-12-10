@@ -3077,3 +3077,290 @@ class Command_chmod(_StockChmod):
 
 
 _reg(Command_chmod, "chmod", "/bin/chmod", "/usr/bin/chmod")
+
+
+# ---------------------------------------------------------------- round 10 (2026-12-10): ldd / ld.so / tty
+# ldd: one ASLR layout per run like the kernel's top-down mmap: ld.so highest, each library right below the previous
+# one (load order), vdso near the stack. ld.so: the program interpreter runs programs, --list = ldd, --verify, errors.
+from cowrie.commands import binstubs as _BS  # noqa: E402
+from cowrie.commands import sysextra as _SXM  # noqa: E402
+
+LIB_SIZE = {
+    "libc.so.6": 0x1e1000, "libselinux.so.1": 0x2c000, "libpcre2-8.so.0": 0x9a000, "libm.so.6": 0xdd000,
+    "libz.so.1": 0x1c000, "libcrypto.so.3": 0x45b000, "libssl.so.3": 0x9c000, "libtinfo.so.6": 0x30000,
+    "libacl.so.1": 0xa000, "libsystemd.so.0": 0xd8000, "libgcrypt.so.20": 0x127000, "liblzma.so.5": 0x2c000,
+    "libzstd.so.1": 0xc4000, "liblz4.so.1": 0x22000, "libgpg-error.so.0": 0x2a000, "libpam.so.0": 0x12000,
+    "libaudit.so.1": 0x2a000, "libcap-ng.so.0": 0x7000, "libcrypt.so.1": 0x3b000, "libexpat.so.1": 0x2c000,
+    "libgssapi_krb5.so.2": 0x55000, "libkrb5.so.3": 0xd6000, "libk5crypto.so.3": 0x32000, "libcom_err.so.2": 0x6000,
+    "libkrb5support.so.0": 0x11000, "libkeyutils.so.1": 0x7000, "libresolv.so.2": 0x13000, "libwrap.so.0": 0xc000,
+    "libpopt.so.0": 0xe000, "libxxhash.so.0": 0x16000, "libsystemd-shared-252.so": 0x230000, "libblkid.so.1": 0x4a000,
+    "libcap.so.2": 0x9000, "libip4tc.so.2": 0x9000, "libkmod.so.2": 0x1b000, "libmount.so.1": 0x50000,
+    "libseccomp.so.2": 0x13000, "libpthread.so.0": 0x6000, "libdl.so.2": 0x6000, "librt.so.1": 0x6000,
+}
+LD_SO = "/lib64/ld-linux-x86-64.so.2"
+LD_NAMES = (LD_SO, "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "/usr/lib64/ld-linux-x86-64.so.2")
+
+
+def _lib_size(lib: str) -> int:
+    if lib in LIB_SIZE:
+        return LIB_SIZE[lib]
+    h = sum(lib.encode()) * 2654435761 % 0x30
+    return 0x10000 + h * 0x1000
+
+
+def ldd_lines(prog_base: str) -> list:
+    libs = _BS.LDD_LIBS.get(prog_base, ["libc.so.6"])
+    r = random.SystemRandom()
+    ld = (0x7f << 40) | (r.randrange(0x0100000, 0xfffffff) << 12)
+    vdso = (0x7ffc << 32) + (r.randrange(0, 0x3fffe0) << 12)  # 0x7ffc00000000-0x7fffffe00000, above the stack gap
+    cur = ld - 0x2000 - r.choice((0x0, 0x2000, 0x4000))  # ld.so.cache / rtld data mapped below ld.so first
+    out = [f"\tlinux-vdso.so.1 (0x{vdso:016x})"]
+    for lib in libs:
+        cur -= _lib_size(lib)
+        out.append(f"\t{lib} => /lib/x86_64-linux-gnu/{lib} (0x{cur:016x})")
+    out.append(f"\t/lib64/ld-linux-x86-64.so.2 (0x{ld:016x})")
+    return out
+
+
+def _elf_kind(cmd, path: str):
+    """'dir' | 'missing' | 'elf' | 'noelf' (cmd = a binstubs B command)."""
+    if not cmd.fs.exists(path):
+        return "missing"
+    if cmd.fs.isdir(path):
+        return "dir"
+    real = cmd.real(path, "e") or path
+    data = (cmd.read(real) or b"")[:4]
+    nd = cmd.node(real)
+    if data == b"\x7fELF" or (not data and nd is not None and nd[F.A_MODE] & 0o111
+                              and real.startswith(("/usr/bin/", "/usr/sbin/", "/usr/lib", "/bin/", "/sbin/"))):
+        return "elf"
+    return "noelf"
+
+
+class Command_ldd10(_BS.Command_ldd):
+    cmd_name = "ldd"
+
+    def run(self):
+        if "--help" in self.args:
+            self.write("Usage: ldd [OPTION]... FILE...\n      --help              print this help and exit\n"
+                       "      --version           print version information and exit\n"
+                       "  -d, --data-relocs       process data relocations\n"
+                       "  -r, --function-relocs   process data and function relocations\n"
+                       "  -u, --unused            print unused direct dependencies\n"
+                       "  -v, --verbose           print all information\n\n"
+                       "For bug reporting instructions, please see:\n<http://www.debian.org/Bugs/>.\n")
+            return
+        if "--version" in self.args:
+            return super().run()
+        bad = [x for x in self.args if x.startswith("-") and x not in ("-d", "-r", "-u", "-v", "--data-relocs",
+                                                                      "--function-relocs", "--unused", "--verbose", "--")]
+        if bad:
+            o = bad[0]
+            msg = f"unrecognized option '{o}'" if o.startswith("--") else f"invalid option -- '{o[1:2]}'"
+            self.errorWrite(f"ldd: {msg}\nTry `ldd --help' for more information.\n")
+            self.exit_code = 1
+            return
+        a = [x for x in self.args if not x.startswith("-")]
+        if not a:
+            self.errorWrite("ldd: missing file arguments\nTry `ldd --help' for more information.\n")
+            self.exit_code = 1
+            return
+        for f in a:
+            p = self.ap(f)
+            if len(a) > 1:
+                self.write(f"{f}:\n")
+            k = _elf_kind(self, p)
+            if k == "missing":
+                self.errorWrite(f"ldd: {f}: No such file or directory\n")
+                self.exit_code = 1
+            elif k == "dir":
+                self.errorWrite(f"ldd: {f}: not regular file\n")
+                self.exit_code = 1
+            elif k == "noelf":
+                self.write("\tnot a dynamic executable\n")
+                self.exit_code = 1
+            else:
+                real = self.real(p, "e") or p
+                self.write("\n".join(ldd_lines(posixpath.basename(real))) + "\n")
+
+
+LDSO_HELP = """Usage: {argv0} [OPTION]... EXECUTABLE-FILE [ARGS-FOR-PROGRAM...]
+You have invoked 'ld.so', the program interpreter for dynamically-linked
+ELF programs.  Usually, the program interpreter is invoked automatically
+when a dynamically-linked executable is started.
+
+You may invoke the program interpreter program directly from the command
+line to load and run an ELF executable file; this is like executing that
+file itself, but always uses the program interpreter you invoked,
+instead of the program interpreter specified in the executable file you
+run.  Invoking the program interpreter directly provides access to
+additional diagnostics, and changing the dynamic linker behavior without
+setting environment variables (which would be inherited by subprocesses).
+
+  --list                list all dependencies and how they are resolved
+  --verify              verify that given object really is a dynamically linked
+                        object we can handle
+  --inhibit-cache       Do not use /etc/ld.so.cache
+  --library-path PATH   use given PATH instead of content of the environment
+                        variable LD_LIBRARY_PATH
+  --glibc-hwcaps-prefix PREFIX
+                        set the prefix of the glibc-hwcaps subdirectories
+  --glibc-hwcaps-mask MASK
+                        only search glibc-hwcaps subdirectories matching MASK
+  --inhibit-rpath LIST  ignore RUNPATH and RPATH information in object names
+                        in LIST
+  --audit LIST          use objects named in LIST as auditors
+  --preload LIST        preload objects named in LIST
+  --argv0 STRING        set argv[0] to STRING before running
+  --list-tunables       list all tunables with minimum and maximum values
+  --list-diagnostics    list diagnostics information
+  --help                display this help and exit
+  --version             output version information and exit
+
+This program interpreter self-identifies as: /lib64/ld-linux-x86-64.so.2
+
+Shared library search path:
+  (libraries located via /etc/ld.so.cache)
+  /lib/x86_64-linux-gnu (system search path)
+  /usr/lib/x86_64-linux-gnu (system search path)
+  /lib (system search path)
+  /usr/lib (system search path)
+
+Subdirectories of glibc-hwcaps directories, in priority order:
+  x86-64-v4
+  x86-64-v3 (supported, searched)
+  x86-64-v2 (supported, searched)
+
+Legacy HWCAP subdirectories under library search path directories:
+  haswell (AT_PLATFORM; supported, searched)
+  tls (supported, searched)
+  avx512_1
+  x86_64 (supported, searched)
+"""
+LDSO_VERSION = ("ld.so (Debian GLIBC 2.36-9+deb12u14) stable release version 2.36.\n"
+                "Copyright (C) 2022 Free Software Foundation, Inc.\n"
+                "This is free software; see the source for copying conditions.  There is NO\n"
+                "warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR\nPURPOSE.\n")
+
+
+class Command_ldso(_BS.B):
+    cmd_name = "ld-linux-x86-64.so.2"
+
+    def run(self):
+        argv0 = getattr(self.pp, "argv0", None) or LD_SO
+        args = list(self.args)
+        mode = "run"
+        new_argv0 = None
+        while args and args[0].startswith("--"):
+            o = args.pop(0)
+            if o == "--":
+                break
+            if o in ("--list", "--verify"):
+                mode = o[2:]
+            elif o in ("--inhibit-cache",):
+                pass
+            elif o in ("--library-path", "--glibc-hwcaps-prefix", "--glibc-hwcaps-mask", "--inhibit-rpath",
+                       "--audit", "--preload", "--argv0"):
+                if not args:
+                    self.errorWrite(f"{argv0}: option '{o}' requires an argument\n"
+                                    f"Try '{argv0} --help' for more information.\n")
+                    self.exit_code = 1
+                    return
+                v = args.pop(0)
+                if o == "--argv0":
+                    new_argv0 = v
+            elif o == "--help":
+                self.write(LDSO_HELP.format(argv0=argv0))
+                return
+            elif o == "--version":
+                self.write(LDSO_VERSION)
+                return
+            elif o in ("--list-tunables", "--list-diagnostics"):
+                self.write("glibc.rtld.nns: 0x4 (min: 0x1, max: 0x10)\n" if o == "--list-tunables" else
+                           "dl_pagesize=0x1000\ndl_platform=\"haswell\"\n")
+                return
+            else:
+                self.errorWrite(f"{argv0}: unrecognized option '{o}'\nTry '{argv0} --help' for more information.\n")
+                self.exit_code = 1
+                return
+        if not args:
+            self.errorWrite(f"{argv0}: missing program name\nTry '{argv0} --help' for more information.\n")
+            self.exit_code = 1
+            return
+        prog = args[0]
+        p = self.ap(prog) if "/" in prog else None
+        k = _elf_kind(self, p) if p else "missing"
+        if mode == "verify":
+            self.exit_code = 0 if k == "elf" else (2 if k == "noelf" else 1)
+            return
+        if k != "elf":
+            why = {"missing": "cannot open shared object file: No such file or directory",
+                   "dir": "cannot read file data: Is a directory",
+                   "noelf": "invalid ELF header"}[k]
+            self.errorWrite(f"{prog}: error while loading shared libraries: {prog}: {why}\n")
+            self.exit_code = 127
+            return
+        real = self.real(p, "e") or p
+        if mode == "list":
+            self.write("\n".join(ldd_lines(posixpath.basename(real))) + "\n")
+            return
+        cls = self.protocol.getCommand(real, (self.environ.get("PATH") or "/usr/bin:/bin").split(":"), self.cwd)
+        if cls is None:
+            cls = self.protocol.getCommand(posixpath.basename(real), (self.environ.get("PATH") or "/usr/bin:/bin").split(":"),
+                                           self.cwd)
+        if cls is None or cls is Command_ldso:
+            self.exit_code = 0
+            return
+        try:
+            self.pp.argv0 = new_argv0 or prog
+        except Exception:
+            pass
+        self.exec_command(self.pp, cls, *args[1:])
+        return True
+
+
+class Command_tty10(_SXM.Command_tty):
+    """tty: this login's own pts (round 10: procdyn registry; sysextra's says /dev/pts/0 for everyone)."""
+
+    def run(self):
+        if "-s" in self.args or "--silent" in self.args or "--quiet" in self.args:
+            self.exit_code = 0 if self.has_pty else 1
+            return
+        if "--help" in self.args:
+            self.write("Usage: tty [OPTION]...\nPrint the file name of the terminal connected to standard input.\n\n"
+                       "  -s, --silent, --quiet   print nothing, only return an exit status\n"
+                       "      --help        display this help and exit\n"
+                       "      --version     output version information and exit\n\n"
+                       "GNU coreutils online help: <https://www.gnu.org/software/coreutils/>\n"
+                       "Report any translation bugs to <https://translationproject.org/team/>\n"
+                       "Full documentation <https://www.gnu.org/software/coreutils/tty>\n"
+                       "or available locally via: info '(coreutils) tty invocation'\n")
+            return
+        if "--version" in self.args:
+            self.write("tty (GNU coreutils) 9.1\nCopyright (C) 2022 Free Software Foundation, Inc.\n"
+                       "License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\n"
+                       "This is free software: you are free to change and redistribute it.\n"
+                       "There is NO WARRANTY, to the extent permitted by law.\n\nWritten by David MacKenzie.\n")
+            return
+        extra = [x for x in self.args if not x.startswith("-") or x == "-"]
+        if extra:
+            self.errorWrite(f"tty: extra operand '{extra[0]}'\nTry 'tty --help' for more information.\n")
+            self.exit_code = 2
+            return
+        if not self.has_pty:
+            self.write("not a tty\n")
+            self.exit_code = 1
+            return
+        path = None
+        try:
+            from cowrie.shell import procdyn
+            path = procdyn.tty_path(self.protocol)
+        except Exception:
+            pass
+        self.write((path or self.environ.get("SSH_TTY") or "/dev/pts/0") + "\n")
+
+
+_reg(Command_ldd10, "ldd", "/usr/bin/ldd", "/bin/ldd")
+_reg(Command_ldso, *LD_NAMES)
+_reg(Command_tty10, "tty", "/usr/bin/tty", "/bin/tty")

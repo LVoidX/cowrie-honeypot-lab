@@ -46,7 +46,7 @@ SYNC_EVERY = 15.0
 IMAGE_T = 1742026320  # = sysextra.IMAGE_T / build_fs IMAGE (2025-03-15 08:12 UTC)
 NOATIME = ("/srv/backup",)  # mounted noatime (fstab)
 EXT4_BASE_K = 78_112  # used blocks of an empty 1.8T ext4 (journal + root/lost+found), KiB
-SRV_RESERVED_K = 96_086_233  # 5 % root reserve of sdb1 (df avail = size - used - reserve)
+SRV_RESERVED_K = 96_086_232  # 5 % root reserve of sdb1 = 24021558 4K blocks (df avail = size - used - reserve)
 _busy = threading.local()
 
 

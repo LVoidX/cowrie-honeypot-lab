@@ -29,6 +29,7 @@ INSERT INTO `accounts` VALUES (1,'admin','$2y$10$Q8m1eN0vYk3rTqv7cZr7reXo0b2Yg1p
 UNLOCK TABLES;
 -- Dump completed on 2026-10-29 14:06:31
 """)
+# round 10: the deployed notes.txt / wg0.conf header are rewritten by patches/persona.py (ordinary admin notes)
 open('fs/root/notes.txt','w',newline='\n').write("""TODO (backup box)
 - nightly db dump -> /root/backup-db.sql, then sync to s3 with the backup-s3 profile (keys in ~/.aws)
 - office vpn config in /etc/wireguard/wg0.conf, only for restores!!

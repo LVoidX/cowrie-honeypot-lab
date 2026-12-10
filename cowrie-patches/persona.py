@@ -828,7 +828,8 @@ print("proc/sys files:", len(_sysctl))
 _T = FIRSTBOOT + 60
 for _want, _units in {
     "multi-user.target.wants": ["cron.service", "e2scrub_reap.service", "remote-fs.target", "rsync.service",
-                                "ssh.service", "systemd-networkd.service", "unattended-upgrades.service"],
+                                "ssh.service", "systemd-networkd.service", "unattended-upgrades.service",
+                                "cloud-init.target"],
     "timers.target.wants": ["apt-daily-upgrade.timer", "apt-daily.timer", "dpkg-db-backup.timer", "e2scrub_all.timer",
                             "fstrim.timer", "logrotate.timer", "man-db.timer"],
     "getty.target.wants": ["getty@tty1.service"],
@@ -1344,3 +1345,537 @@ for a, b, _cmd, _by, pk, _auto in _apt_ev:
                 n_ = node(f"/var/lib/dpkg/info/{fn}.{ext}")
                 if n_ is not None:
                     n_[A_CTIME] = int(b - 2)
+
+# ================================================================ round 10 (audit 7): cloud identity
+# The box is the stock debian-12-genericcloud image imported as an OCI custom image (Oracle ships no Debian platform
+# image, so no oracle-cloud-agent either). cloud-init (Oracle datasource) did the first boot: hostname, host keys,
+# the networkd .network file and, via manage_resolv_conf, a static /etc/resolv.conf pointing at the VCN resolver.
+# systemd-resolved is not installed, so nothing rewrites it. Everything here agrees with networkctl/systemctl.
+import base64 as _b64
+_VCN = "vcn03170937"            # OCI console default name (created 2025-03-17 09:37, just before FIRSTBOOT)
+_SUB = "sub03170937"
+_DOM = f"{_SUB}.{_VCN}.oraclevcn.com"
+_OCID = "ocid1.instance.oc1.eu-amsterdam-1.an" + _b64.b32encode(hashlib.sha256(("ocid" + HOST).encode()).digest()).decode().lower().rstrip("=")[:58]
+try:
+    _IP = re.search(r"inet (10\.[\d.]+)/", subprocess.run(["ip", "-4", "-o", "addr"], capture_output=True, text=True).stdout).group(1)
+except Exception:
+    _IP = "10.0.3.158"
+_CI_V = "22.4.2-1+deb12u1"
+_RESOLV = ("# Your system has been configured with 'manage-resolv-conf' set to true.\n"
+           "# As a result, cloud-init has written this file with configuration data\n"
+           "# that it has been provided. Cloud-init, by default, will write this file\n"
+           "# a single time (PER_ONCE).\n#\n"
+           f"nameserver 169.254.169.254\nsearch {_DOM} {_VCN}.oraclevcn.com\n")
+put("/etc/resolv.conf", _RESOLV, t=FIRSTBOOT + 9)
+mkdir("/etc/systemd/network", t=FIRSTBOOT + 8)
+put("/etc/systemd/network/10-cloud-init-eth0.network",
+    f"[Match]\nMACAddress={_MAC}\nName=eth0\n\n[Network]\nDHCP=ipv4\n\n", t=FIRSTBOOT + 8)
+node("/etc/systemd/network")[A_CTIME] = FIRSTBOOT + 8
+# ifupdown is installed in the image but unused (networking.service masked); its config is the Debian default
+mkdir("/etc/network", t=IMAGE + 200)
+for _d in ("if-down.d", "if-post-down.d", "if-pre-up.d", "if-up.d", "interfaces.d"):
+    mkdir(f"/etc/network/{_d}", t=IMAGE + 200)
+put("/etc/network/interfaces", "# interfaces(5) file used by ifup(8) and ifdown(8)\n"
+    "# Include files from /etc/network/interfaces.d:\nsource /etc/network/interfaces.d/*\n", t=IMAGE + 200)
+
+# /etc/cloud as the cloud-init package + the debian-cloud-images build leave it
+mkdir("/etc/cloud", t=IMAGE + 260)
+for _d in ("cloud.cfg.d", "templates", "clean.d"):
+    mkdir(f"/etc/cloud/{_d}", t=IMAGE + 260)
+put("/etc/cloud/cloud.cfg", """# The top level settings are used as module
+# and base configuration.
+
+# A set of users which may be applied and/or used by various modules
+# when a 'default' entry is found it will reference the 'default_user'
+# from the distro configuration specified below
+users:
+   - default
+
+# If this is set, 'root' will not be able to ssh in and they
+# will get a message to login instead as the default $user
+disable_root: true
+
+# This will cause the set+update hostname module to not operate (if true)
+preserve_hostname: false
+
+# If you use datasource_list array, keep array items in a single line.
+# If you use multi line array, ds-identify script won't read array items.
+# Example datasource config
+# datasource:
+#    Ec2:
+#      metadata_urls: [ 'blah.com' ]
+#      timeout: 5 # (defaults to 50 seconds)
+#      max_wait: 10 # (defaults to 120 seconds)
+
+# The modules that run in the 'init' stage
+cloud_init_modules:
+ - migrator
+ - seed_random
+ - bootcmd
+ - write-files
+ - growpart
+ - resizefs
+ - disk_setup
+ - mounts
+ - set_hostname
+ - update_hostname
+ - update_etc_hosts
+ - ca-certs
+ - rsyslog
+ - users-groups
+ - ssh
+
+# The modules that run in the 'config' stage
+cloud_config_modules:
+ - snap
+ - ssh-import-id
+ - keyboard
+ - locale
+ - set-passwords
+ - grub-dpkg
+ - apt-pipelining
+ - apt-configure
+ - ntp
+ - timezone
+ - disable-ec2-metadata
+ - runcmd
+ - byobu
+
+# The modules that run in the 'final' stage
+cloud_final_modules:
+ - package-update-upgrade-install
+ - fan
+ - landscape
+ - lxd
+ - write-files-deferred
+ - puppet
+ - chef
+ - mcollective
+ - salt-minion
+ - reset_rmc
+ - refresh_rmc_and_interface
+ - rightscale_userdata
+ - scripts-vendor
+ - scripts-per-once
+ - scripts-per-boot
+ - scripts-per-instance
+ - scripts-user
+ - ssh-authkey-fingerprints
+ - keys-to-console
+ - install-hotplug
+ - phone-home
+ - final-message
+ - power-state-change
+
+# System and/or distro specific settings
+# (not accessible to handlers/transforms)
+system_info:
+   # This will affect which distro class gets used
+   distro: debian
+   # Default user name + that default users groups (if added/used)
+   default_user:
+     name: debian
+     lock_passwd: True
+     gecos: Debian
+     groups: [adm, audio, cdrom, dialout, dip, floppy, plugdev, sudo, video]
+     sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+     shell: /bin/bash
+   # Other config here will be given to the distro class and/or path classes
+   paths:
+      cloud_dir: /var/lib/cloud/
+      templates_dir: /etc/cloud/templates/
+   package_mirrors:
+     - arches: [default]
+       failsafe:
+         primary: https://deb.debian.org/debian
+         security: https://deb.debian.org/debian-security
+   ssh_svcname: ssh
+""", t=IMAGE + 260)
+put("/etc/cloud/cloud.cfg.d/00_debian.cfg", """# Debian cloud image defaults (debian-cloud-images)
+apt:
+  generate_mirrorlists: true
+  preserve_sources_list: true
+manage_etc_hosts: true
+""", t=IMAGE + 262)
+put("/etc/cloud/cloud.cfg.d/01_debian_cloud.cfg", """apt:
+  generate_mirrorlists: true
+  preserve_sources_list: true
+system_info:
+  default_user:
+    name: debian
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    lock_passwd: True
+    gecos: Debian
+    groups: [adm, audio, cdrom, dialout, dip, floppy, plugdev, sudo, video]
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    shell: /bin/bash
+""", t=IMAGE + 262)
+put("/etc/cloud/cloud.cfg.d/05_logging.cfg", """## This yaml formatted config file handles setting
+## logger information.  The values that are necessary to be set
+## are seen at the bottom.  The top '_log' are only used to remove
+## redundancy in a syslog and fallback-to-file case.
+##
+## The 'log_cfgs' entry defines a list of logger configs
+## Each entry in the list is tried, and the first one that
+## works is used.  If a log_cfg list entry is an array, it will
+## be joined with '\\n'.
+_log:
+ - &log_base |
+   [loggers]
+   keys=root,cloudinit
+
+   [handlers]
+   keys=consoleHandler,cloudLogHandler
+
+   [formatters]
+   keys=simpleFormatter,arg0Formatter
+
+   [logger_root]
+   level=DEBUG
+   handlers=consoleHandler,cloudLogHandler
+
+   [logger_cloudinit]
+   level=DEBUG
+   qualname=cloudinit
+   handlers=
+   propagate=1
+
+   [handler_consoleHandler]
+   class=StreamHandler
+   level=WARNING
+   formatter=arg0Formatter
+   args=(sys.stderr,)
+
+   [formatter_arg0Formatter]
+   format=%(asctime)s - %(filename)s[%(levelname)s]: %(message)s
+
+   [formatter_simpleFormatter]
+   format=[CLOUDINIT] %(filename)s[%(levelname)s]: %(message)s
+ - &log_file |
+   [handler_cloudLogHandler]
+   class=FileHandler
+   level=DEBUG
+   formatter=arg0Formatter
+   args=('/var/log/cloud-init.log', 'a', 'UTF-8')
+
+log_cfgs:
+ - [ *log_base, *log_file ]
+
+# The output configuration
+output: {all: '| tee -a /var/log/cloud-init-output.log'}
+""", t=IMAGE + 140)
+put("/etc/cloud/cloud.cfg.d/README", "# All files with the '.cfg' extension in this directory will be read by\n"
+    "# cloud-init. They are read in lexical order. Later files overwrite values in\n# earlier files.\n", t=IMAGE + 140)
+put("/etc/cloud/cloud.cfg.d/90-oci.cfg", f"""# custom image on OCI: Oracle datasource only, resolver = VCN DNS
+datasource_list: [ Oracle, None ]
+manage_resolv_conf: true
+resolv_conf:
+  nameservers: ['169.254.169.254']
+  searchdomains:
+    - {_DOM}
+    - {_VCN}.oraclevcn.com
+""", t=FIRSTBOOT - 1500)
+node("/etc/cloud/cloud.cfg.d")[A_CTIME] = FIRSTBOOT - 1500
+for _tp in ("hosts.debian.tmpl", "resolv.conf.tmpl", "sources.list.debian.tmpl", "timesyncd.conf.tmpl",
+            "chrony.conf.debian.tmpl", "ntp.conf.debian.tmpl"):
+    put(f"/etc/cloud/templates/{_tp}", "## template:jinja\n", t=IMAGE + 140)
+put("/etc/cloud/templates/resolv.conf.tmpl", """## template:jinja
+# Your system has been configured with 'manage-resolv-conf' set to true.
+# As a result, cloud-init has written this file with configuration data
+# that it has been provided. Cloud-init, by default, will write this file
+# a single time (PER_ONCE).
+#
+{% if nameservers is defined %}
+{% for server in nameservers %}
+nameserver {{server}}
+{% endfor %}
+
+{% endif -%}
+{% if searchdomains is defined %}
+search {% for search in searchdomains %}{{search}} {% endfor %}
+
+{% endif %}
+{% if domain is defined %}
+domain {{domain}}
+{% endif %}
+{% if sortlist is defined %}
+
+sortlist {% for sort in sortlist %}{{sort}} {% endfor %}
+{% endif %}
+{% if options or flags %}
+
+options {% for flag in flags %}{{flag}} {% endfor %}
+{% for key, value in options.items() -%}
+ {{key}}:{{value}}
+{% endfor %}
+{% endif %}
+""", t=IMAGE + 140)
+for _ub in ("cloud-init", "cloud-id", "cloud-init-per"):
+    put(f"/usr/bin/{_ub}", "#!/usr/bin/python3\n", mode=0o755, t=IMAGE + 140)
+
+# /var/lib/cloud: the instance cache from the first boot, sem files, boot markers of the current boot
+_CL = "/var/lib/cloud"
+mkdir(_CL, t=FIRSTBOOT + 5)
+for _d in ("data", "handlers", "instances", "scripts", "scripts/per-boot", "scripts/per-instance", "scripts/per-once",
+           "scripts/vendor", "seed", "sem"):
+    mkdir(f"{_CL}/{_d}", t=FIRSTBOOT + 5)
+_IN = f"{_CL}/instances/{_OCID}"
+for _d in ("", "/handlers", "/scripts", "/sem"):
+    mkdir(_IN + _d, t=FIRSTBOOT + 7)
+link(f"{_CL}/instance", _IN, t=FIRSTBOOT + 7)
+_bt = BOOT + 15
+put(f"{_CL}/data/instance-id", _OCID + "\n", t=BOOT + 6)
+put(f"{_CL}/data/previous-instance-id", _OCID + "\n", t=BOOT + 6)
+put(f"{_CL}/data/python-version", '"3.11"', t=BOOT + 6)
+put(f"{_CL}/data/set-hostname", json.dumps({"fqdn": f"{HOST}.{_DOM}", "hostname": HOST}), t=FIRSTBOOT + 7)
+put(f"{_CL}/data/previous-hostname", HOST, t=FIRSTBOOT + 7)
+put(f"{_CL}/data/previous-datasource", f"DataSourceOracle: DataSourceOracle\n", t=BOOT + 6)
+put(f"{_CL}/data/status.json", json.dumps({"v1": {
+    "boot_status_code": "enabled-by-generator", "datasource": "oracle", "detail": "DataSourceOracle",
+    "errors": [], "init": {"errors": [], "finished": BOOT + 9.61, "recoverable_errors": {}, "start": BOOT + 7.12},
+    "init-local": {"errors": [], "finished": BOOT + 6.88, "recoverable_errors": {}, "start": BOOT + 5.97},
+    "last_update": time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(_bt)),
+    "modules-config": {"errors": [], "finished": BOOT + 11.98, "recoverable_errors": {}, "start": BOOT + 11.23},
+    "modules-final": {"errors": [], "finished": BOOT + 14.37, "recoverable_errors": {}, "start": BOOT + 13.85},
+    "stage": None}}, indent=1), t=_bt)
+put(f"{_CL}/data/result.json", json.dumps({"v1": {"datasource": "DataSourceOracle", "errors": []}}, indent=1), t=_bt)
+link("/run/cloud-init/status.json", f"{_CL}/data/status.json", t=BOOT + 6)
+link("/run/cloud-init/result.json", f"{_CL}/data/result.json", t=_bt)
+put("/run/cloud-init/cloud-id", "oracle\n", t=BOOT + 6)
+link("/run/cloud-init/cloud-id-oracle", "/run/cloud-init/cloud-id", t=BOOT + 6)
+put("/run/cloud-init/ds-identify.log", "[up 2.01s] ds-identify\npolicy loaded: mode=search report=false found=all maybe=all notfound=disabled\n"
+    "/etc/cloud/cloud.cfg.d/90-oci.cfg set datasource_list: [ Oracle, None ]\nDMI_PRODUCT_NAME=Standard PC (i440FX + PIIX, 1996)\n"
+    "DMI_SYS_VENDOR=QEMU\nDMI_PRODUCT_SERIAL=Not Specified\nDMI_PRODUCT_UUID=\nPID_1_PRODUCT_NAME=unavailable\n"
+    "DMI_CHASSIS_ASSET_TAG=OracleCloud.com\nFS_LABELS=,backup\nISO9660_DEVS=\nKERNEL_CMDLINE=BOOT_IMAGE=/boot/vmlinuz-6.1.0-32-amd64 "
+    "root=PARTUUID=" + hashlib.md5(b"rootpart").hexdigest()[:8] + "-01 ro console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0\n"
+    "VIRT=kvm\nUNAME_KERNEL_NAME=Linux\nUNAME_MACHINE=x86_64\nDSNAME=\nDSLIST=Oracle None\nMODE=search\n"
+    "ON_FOUND=all\nON_MAYBE=all\nON_NOTFOUND=disabled\npid=223 ppid=209\nis_container=false\n"
+    "single entry in datasource_list (Oracle None) use that.\n[up 2.09s] returning 0\n", t=BOOT + 2)
+put("/run/cloud-init/enabled", "", t=BOOT + 2)
+put(f"{_IN}/boot-finished", f"{BOOT + 14.36:.2f} - v. 22.4.2\n", t=BOOT + 14)
+put(f"{_IN}/datasource", f"DataSourceOracle: DataSourceOracle\n", t=FIRSTBOOT + 7)
+put(f"{_IN}/cloud-config.txt", "#cloud-config\n{}\n", mode=0o600, t=FIRSTBOOT + 7)
+put(f"{_IN}/user-data.txt", "", mode=0o600, t=FIRSTBOOT + 7)
+put(f"{_IN}/user-data.txt.i", "", mode=0o600, t=FIRSTBOOT + 7)
+put(f"{_IN}/vendor-data.txt", "", mode=0o600, t=FIRSTBOOT + 7)
+put(f"{_IN}/vendor-data.txt.i", "", mode=0o600, t=FIRSTBOOT + 7)
+put(f"{_IN}/vendor-data2.txt", "", mode=0o600, t=FIRSTBOOT + 7)
+put(f"{_IN}/vendor-data2.txt.i", "", mode=0o600, t=FIRSTBOOT + 7)
+put(f"{_IN}/obj.pkl", bytes(hashlib.sha256(_OCID.encode()).digest()) * 211, mode=0o400, t=BOOT + 9)
+for _i, _m in enumerate(("config_apt_configure", "config_apt_pipelining", "config_bootcmd", "config_ca_certs",
+                         "config_disk_setup", "config_grub_dpkg", "config_keyboard", "config_keys_to_console",
+                         "config_locale", "config_mounts", "config_rsyslog", "config_runcmd", "config_scripts_per_instance",
+                         "config_scripts_user", "config_scripts_vendor", "config_seed_random", "config_set_hostname",
+                         "config_set_passwords", "config_ssh", "config_ssh_authkey_fingerprints", "config_timezone",
+                         "config_users_groups", "config_write_files", "config_write_files_deferred", "consume_data",
+                         "install_hotplug")):
+    put(f"{_IN}/sem/{_m}", f"{FIRSTBOOT + 7 + _i * 0.21:.6f}\n", t=FIRSTBOOT + 7 + _i // 5)
+put(f"{_CL}/sem/config_scripts_per_once.once", f"{FIRSTBOOT + 13.9:.6f}\n", t=FIRSTBOOT + 13)
+
+# logs: one block per boot (first boot did the real work; later boots only re-check the instance)
+def _ci_ts(t):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t)) + ",%03d" % int((t % 1) * 1000)
+
+
+def _ci_up(t):
+    return time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(t))
+
+
+_CIB = [(FIRSTBOOT, True)] + [(BOOT - 9 * 86400 + 118, False), (BOOT - 492, False), (BOOT, False)]
+_cil, _cio = [], []
+for _b, _first in _CIB:
+    u = lambda s: _b + s  # noqa: E731
+    _cil += [f"{_ci_ts(u(5.97))} - util.py[DEBUG]: Cloud-init v. 22.4.2 running 'init-local' at {_ci_up(u(5.97))}. Up 5.97 seconds.",
+             f"{_ci_ts(u(5.98))} - main.py[DEBUG]: No kernel command line url found.",
+             f"{_ci_ts(u(5.98))} - main.py[DEBUG]: Closing stdin.",
+             f"{_ci_ts(u(5.99))} - util.py[DEBUG]: Writing to /var/log/cloud-init.log - ab: [640] 0 bytes",
+             f"{_ci_ts(u(6.02))} - __init__.py[DEBUG]: Looking for data source in: ['Oracle', 'None'], via packages ['', 'cloudinit.sources'] that matches dependencies ['FILESYSTEM']",
+             f"{_ci_ts(u(6.03))} - __init__.py[DEBUG]: Searching for local data source in: ['DataSourceOracle']",
+             f"{_ci_ts(u(6.03))} - handlers.py[DEBUG]: start: init-local/search-Oracle: searching for local data from DataSourceOracle",
+             f"{_ci_ts(u(6.04))} - __init__.py[DEBUG]: Seeing if we can get any data from <class 'cloudinit.sources.DataSourceOracle.DataSourceOracle'>",
+             f"{_ci_ts(u(6.12))} - ephemeral.py[DEBUG]: Received dhcp lease on eth0 for {_IP}/255.255.255.0",
+             f"{_ci_ts(u(6.31))} - url_helper.py[DEBUG]: [0/1] open 'http://169.254.169.254/opc/v2/instance/' with {{'url': 'http://169.254.169.254/opc/v2/instance/', 'stream': False, 'allow_redirects': True, 'method': 'GET', 'timeout': 5.0, 'headers': {{'User-Agent': 'Cloud-Init/22.4.2', 'Authorization': 'Bearer Oracle'}}}} configuration",
+             f"{_ci_ts(u(6.36))} - url_helper.py[DEBUG]: Read from http://169.254.169.254/opc/v2/instance/ (200, 2312b) after 1 attempts",
+             f"{_ci_ts(u(6.41))} - url_helper.py[DEBUG]: Read from http://169.254.169.254/opc/v2/vnics/ (200, 293b) after 1 attempts",
+             f"{_ci_ts(u(6.52))} - handlers.py[DEBUG]: finish: init-local/search-Oracle: SUCCESS: found local data from DataSourceOracle",
+             f"{_ci_ts(u(6.53))} - stages.py[INFO]: Loaded datasource DataSourceOracle - DataSourceOracle",
+             (f"{_ci_ts(u(6.60))} - stages.py[DEBUG]: Previous iid: NO_PREVIOUS_INSTANCE_ID; New iid: {_OCID}" if _first else
+              f"{_ci_ts(u(6.60))} - stages.py[DEBUG]: previous iid found to be {_OCID}"),
+             f"{_ci_ts(u(6.71))} - stages.py[DEBUG]: Applying network configuration from ds bringup=False: {{'version': 1, 'config': [{{'type': 'physical', 'name': 'eth0', 'mac_address': '{_MAC}', 'mtu': 9000, 'subnets': [{{'type': 'dhcp'}}]}}]}}",
+             f"{_ci_ts(u(6.74))} - __init__.py[DEBUG]: Selected renderer 'networkd' from priority list: ['networkd']",
+             (f"{_ci_ts(u(6.75))} - util.py[DEBUG]: Writing to /etc/systemd/network/10-cloud-init-eth0.network - wb: [644] 79 bytes" if _first else
+              f"{_ci_ts(u(6.75))} - stages.py[DEBUG]: Not re-applying network configuration: instance id unchanged"),
+             f"{_ci_ts(u(6.88))} - handlers.py[DEBUG]: finish: init-local: SUCCESS: searching for local datasources",
+             f"{_ci_ts(u(7.12))} - util.py[DEBUG]: Cloud-init v. 22.4.2 running 'init' at {_ci_up(u(7.12))}. Up 7.12 seconds.",
+             f"{_ci_ts(u(7.40))} - util.py[DEBUG]: Running command ['ip', '--json', 'addr'] with allowed return codes [0] (shell=False, capture=True)",
+             f"{_ci_ts(u(8.91))} - cc_growpart.py[DEBUG]: '/' NOCHANGE: no change necessary (/dev/sda, 1)",
+             f"{_ci_ts(u(9.02))} - cc_resizefs.py[DEBUG]: Resizing (via resize2fs) took 0.004 seconds" if _first else
+             f"{_ci_ts(u(9.02))} - cc_resizefs.py[DEBUG]: Skipping module named resizefs, already resized",
+             ]
+    if _first:
+        _cil += [f"{_ci_ts(u(9.18))} - cc_set_hostname.py[DEBUG]: Setting the hostname to {HOST}.{_DOM} ({HOST})",
+                 f"{_ci_ts(u(9.24))} - cc_update_etc_hosts.py[DEBUG]: Configuration option 'manage_etc_hosts' is not set, not managing /etc/hosts in module update_etc_hosts",
+                 f"{_ci_ts(u(9.31))} - cc_resolv_conf.py[DEBUG]: Writing resolv.conf from template /etc/cloud/templates/resolv.conf.tmpl",
+                 f"{_ci_ts(u(9.31))} - util.py[DEBUG]: Writing to /etc/resolv.conf - wb: [644] 309 bytes",
+                 f"{_ci_ts(u(9.44))} - cc_ssh.py[DEBUG]: Generating host keys: rsa ecdsa ed25519",
+                 f"{_ci_ts(u(9.55))} - util.py[DEBUG]: Running command ['ssh-keygen', '-t', 'ed25519', '-N', '', '-f', '/etc/ssh/ssh_host_ed25519_key'] with allowed return codes [0] (shell=False, capture=True)",
+                 f"{_ci_ts(u(10.02))} - cc_users_groups.py[DEBUG]: Adding user debian",
+                 f"{_ci_ts(u(10.05))} - distros/__init__.py[WARNING]: Unable to add group 'floppy' to user debian: group already exists"]
+    _cil += [f"{_ci_ts(u(9.61))} - handlers.py[DEBUG]: finish: init-network: SUCCESS: searching for network datasources",
+             f"{_ci_ts(u(11.23))} - util.py[DEBUG]: Cloud-init v. 22.4.2 running 'modules:config' at {_ci_up(u(11.23))}. Up 11.23 seconds.",
+             f"{_ci_ts(u(11.98))} - handlers.py[DEBUG]: finish: modules-config: SUCCESS: running modules for config",
+             f"{_ci_ts(u(13.85))} - util.py[DEBUG]: Cloud-init v. 22.4.2 running 'modules:final' at {_ci_up(u(13.85))}. Up 13.85 seconds.",
+             f"{_ci_ts(u(14.36))} - util.py[DEBUG]: Cloud-init v. 22.4.2 finished at {_ci_up(u(14.36))}. Datasource DataSourceOracle.  Up 14.36 seconds",
+             f"{_ci_ts(u(14.37))} - handlers.py[DEBUG]: finish: modules-final: SUCCESS: running modules for final"]
+    _cio += [f"Cloud-init v. 22.4.2 running 'init-local' at {_ci_up(u(5.97))}. Up 5.97 seconds.",
+             f"Cloud-init v. 22.4.2 running 'init' at {_ci_up(u(7.12))}. Up 7.12 seconds.",
+             "ci-info: ++++++++++++++++++++++++++++++++++++++Net device info+++++++++++++++++++++++++++++++++++++++",
+             "ci-info: +--------+------+----------------------------+---------------+--------+-------------------+",
+             "ci-info: | Device |  Up  |          Address           |      Mask     | Scope  |     Hw-Address    |",
+             "ci-info: +--------+------+----------------------------+---------------+--------+-------------------+",
+             f"ci-info: |  eth0  | True | {_IP:<26} | 255.255.255.0 | global | {_MAC} |",
+             "ci-info: |   lo   | True |         127.0.0.1          |   255.0.0.0   |  host  |         .         |",
+             "ci-info: |   lo   | True |          ::1/128           |       .       |  host  |         .         |",
+             "ci-info: +--------+------+----------------------------+---------------+--------+-------------------+"]
+    if _first:
+        _cio += ["Generating public/private rsa key pair.", "Your identification has been saved in /etc/ssh/ssh_host_rsa_key",
+                 "Your public key has been saved in /etc/ssh/ssh_host_rsa_key.pub",
+                 "Generating public/private ecdsa key pair.", "Your identification has been saved in /etc/ssh/ssh_host_ecdsa_key",
+                 "Your public key has been saved in /etc/ssh/ssh_host_ecdsa_key.pub",
+                 "Generating public/private ed25519 key pair.", "Your identification has been saved in /etc/ssh/ssh_host_ed25519_key",
+                 "Your public key has been saved in /etc/ssh/ssh_host_ed25519_key.pub"]
+    _cio += [f"Cloud-init v. 22.4.2 running 'modules:config' at {_ci_up(u(11.23))}. Up 11.23 seconds.",
+             f"Cloud-init v. 22.4.2 running 'modules:final' at {_ci_up(u(13.85))}. Up 13.85 seconds.",
+             f"Cloud-init v. 22.4.2 finished at {_ci_up(u(14.36))}. Datasource DataSourceOracle.  Up 14.36 seconds"]
+put("/var/log/cloud-init.log", "\n".join(_cil) + "\n", gid=4, mode=0o640, t=BOOT + 14)
+put("/var/log/cloud-init-output.log", "\n".join(_cio) + "\n", gid=4, mode=0o640, t=BOOT + 14)
+
+# dpkg: cloud-init + cloud-guest-utils (growpart) as in every Debian genericcloud image
+_stt = open(node("/var/lib/dpkg/status")[A_REALFILE] or HONEYFS + "/var/lib/dpkg/status", encoding="utf-8").read() \
+    if not isinstance(node("/var/lib/dpkg/status")[A_CONTENTS], bytes) else node("/var/lib/dpkg/status")[A_CONTENTS].decode()
+_bls = [b for b in _stt.split("\n\n") if b.strip()]
+_have = {re.match(r"Package: (\S+)", b).group(1) for b in _bls if b.startswith("Package:")}
+for _nm, _blk in (
+        ("cloud-init", f"Package: cloud-init\nStatus: install ok installed\nPriority: optional\nSection: admin\nInstalled-Size: 2930\n"
+                       "Maintainer: Debian Cloud Team <debian-cloud@lists.debian.org>\nArchitecture: all\n"
+                       f"Version: {_CI_V}\nDepends: isc-dhcp-client | dhcpcd-base, fdisk | gdisk, locales, netbase, procps, "
+                       "python3-configobj, python3-jinja2, python3-jsonpatch, python3-jsonschema, python3-netifaces, "
+                       "python3-oauthlib, python3-requests, python3-serial, python3-yaml, python3:any\n"
+                       "Recommends: cloud-guest-utils, eatmydata, sudo\nSuggests: ssh-import-id\n"
+                       "Conffiles:\n /etc/cloud/cloud.cfg 2c9ba5c1df7a3a2f1ae5c9b8d3f3d0b1\n"
+                       " /etc/cloud/cloud.cfg.d/05_logging.cfg 7e3e2f6f0d1f6e7b1a2b3c4d5e6f7a8b\n"
+                       " /etc/cloud/cloud.cfg.d/README 9e6c9b5d9f8f2fbe9b6a0b8b6b6b0a21\n"
+                       "Description: initialization and customization tool for cloud instances\n"
+                       " Cloud-init provides a framework and tool to configure and customize virtual\n"
+                       " machines and cloud instances for multiple cloud providers.\nHomepage: https://cloud-init.io/"),
+        ("cloud-guest-utils", "Package: cloud-guest-utils\nStatus: install ok installed\nPriority: optional\nSection: admin\n"
+                              "Installed-Size: 71\nMaintainer: Antonio Terceiro <terceiro@debian.org>\nArchitecture: all\n"
+                              "Source: cloud-utils\nVersion: 0.33-1\nDepends: fdisk | gdisk\n"
+                              "Description: cloud guest utilities\n This package contains programs useful inside cloud instance.\n"
+                              " It contains 'growpart' for resizing a partition during boot.\nHomepage: https://github.com/canonical/cloud-utils")):
+    if _nm not in _have:
+        _bls.append(_blk)
+_bls.sort(key=lambda b: re.match(r"Package: (\S+)", b).group(1) if b.startswith("Package:") else "")
+put("/var/lib/dpkg/status", "\n\n".join(_bls) + "\n\n", t=node("/var/lib/dpkg/status")[A_CTIME])
+put("/var/lib/dpkg/info/cloud-init.list", "\n".join(["/.", "/etc", "/etc/cloud", "/etc/cloud/clean.d", "/etc/cloud/cloud.cfg",
+    "/etc/cloud/cloud.cfg.d", "/etc/cloud/cloud.cfg.d/05_logging.cfg", "/etc/cloud/cloud.cfg.d/README", "/etc/cloud/templates",
+    "/etc/cloud/templates/resolv.conf.tmpl", "/lib", "/lib/systemd", "/lib/systemd/system",
+    "/lib/systemd/system/cloud-config.service", "/lib/systemd/system/cloud-config.target",
+    "/lib/systemd/system/cloud-final.service", "/lib/systemd/system/cloud-init-local.service",
+    "/lib/systemd/system/cloud-init.service", "/lib/systemd/system/cloud-init.target", "/usr", "/usr/bin",
+    "/usr/bin/cloud-id", "/usr/bin/cloud-init", "/usr/bin/cloud-init-per", "/usr/share", "/usr/share/doc",
+    "/usr/share/doc/cloud-init"]) + "\n", t=IMAGE + 140)
+for _un, _ud in (("cloud-init-local.service", "Initial cloud-init job (pre-networking)"),
+                 ("cloud-init.service", "Initial cloud-init job (metadata service crawler)"),
+                 ("cloud-config.service", "Apply the settings specified in cloud-config"),
+                 ("cloud-final.service", "Execute cloud user/final scripts")):
+    put(f"/lib/systemd/system/{_un}", f"[Unit]\nDescription={_ud}\nDefaultDependencies=no\n\n[Service]\nType=oneshot\n"
+        f"ExecStart=/usr/bin/cloud-init {'init --local' if 'local' in _un else 'init' if _un == 'cloud-init.service' else 'modules --mode=' + ('config' if 'config' in _un else 'final')}\n"
+        "RemainAfterExit=yes\nTimeoutSec=0\nStandardOutput=journal+console\n\n[Install]\nWantedBy=cloud-init.target\n", t=IMAGE + 140)
+    link(f"/etc/systemd/system/cloud-init.target.wants/{_un}", f"/lib/systemd/system/{_un}", t=IMAGE + 300)
+put("/lib/systemd/system/cloud-init.target", "[Unit]\nDescription=Cloud-init target\nAfter=multi-user.target\n", t=IMAGE + 140)
+print("cloud identity:", _OCID[:48] + "...", _DOM, _IP)
+
+# ================================================================ round 10 (audit 7 s.6): /root less staged
+# notes.txt read like a treasure map (keys here, vpn there, "remove this file"). Now: mark's ordinary scratch notes
+# from the wireguard afternoon. The canary files themselves are untouched (only their surroundings change).
+_NOTES = """bkp-node-04 misc (mark)
+
+disk
+- /srv/backup = sdb1 ext4, label backup, noatime. growing it: resize the block volume in the console,
+  then growpart /dev/sdb 1 + resize2fs /dev/sdb1 (no reboot needed)
+- 61% used 02/06, check again in september
+
+borg
+- compact runs sundays after the check, if it gets slow move it to monday night
+- www01 repo is the biggest (static files), ask them to exclude /var/cache
+
+wg0
+- only for pulling restores into the office net: wg-quick up wg0, copy, wg-quick down wg0
+- not enabled at boot on purpose
+
+todo
+- s3 lifecycle rule for old segments (glacier after 90d?)
+- logrotate for /var/log/borg/*.log
+- full restore test of the studentportal db some day
+"""
+_bait_set("/root/notes.txt", _NOTES.encode(), int(T_WG + 9 * 60 + 40), 0o644)
+_wgn = node("/etc/wireguard/wg0.conf")
+if _wgn is not None:
+    _wb = _bait_bytes(_wgn)
+    if _wb and _wb.startswith(b"# office VPN - do not share\n"):
+        _bait_set("/etc/wireguard/wg0.conf", b"# office (restores only)\n" + _wb[len(b"# office VPN - do not share\n"):],
+                  int(T_WG + 4 * 60 + 12), 0o600)
+# ordinary clutter a root shell leaves behind
+put("/root/.viminfo", f"""# This viminfo file was generated by Vim 9.0.
+# You may edit it if you're careful!
+
+# Viminfo version
+|1,4
+
+# Value of 'encoding' when this file was written
+*encoding=utf-8
+
+
+# hlsearch on (H) or off (h):
+~h
+# Command Line History (newest to oldest):
+:wq
+|2,0,{int(T_WG + 580)},,"wq"
+:q!
+|2,0,{int(T_WG + 250)},,"q!"
+
+# Search String History (newest to oldest):
+?/Endpoint
+|2,1,{int(T_WG + 247)},47,"Endpoint"
+
+# File marks:
+'0  21  0  ~/notes.txt
+|4,48,21,0,{int(T_WG + 580)},"~/notes.txt"
+'1  6  0  /etc/wireguard/wg0.conf
+|4,49,6,0,{int(T_WG + 252)},"/etc/wireguard/wg0.conf"
+'2  3  44  /etc/cron.d/offsite-sync
+|4,50,3,44,{int(T_BORG + 1530)},"/etc/cron.d/offsite-sync"
+
+# Jumplist (newest first):
+-'  21  0  ~/notes.txt
+-'  6  0  /etc/wireguard/wg0.conf
+-'  3  44  /etc/cron.d/offsite-sync
+
+# History of marks within files (newest to oldest):
+
+> ~/notes.txt
+\t*\t{int(T_WG + 578)}\t0
+\t"\t21\t0
+
+> /etc/wireguard/wg0.conf
+\t*\t{int(T_WG + 251)}\t0
+\t"\t6\t0
+""", mode=0o600, t=int(T_WG + 580))
+put("/root/.lesshst", ".less-history-file:\n.search\n\"ERROR\n\"failed\n\"sql01\n", mode=0o600, t=int(_root_end - 140))
+put("/root/.wget-hsts", "# HSTS 1.0 Known Hosts database for GNU Wget.\n# Edit at your own risk.\n"
+    "# <hostname>\t<port>\t<incl. subdomains>\t<created>\t<max-age>\n"
+    f"awscli.amazonaws.com\t0\t0\t{int(T_BORG + 1380)}\t31536000\n", mode=0o600, t=int(T_BORG + 1381))
+mkdir("/root/.cache", mode=0o700, t=int(T_BORG + 1400))
+print("root clutter: notes.txt rewritten, .viminfo/.lesshst/.wget-hsts added")

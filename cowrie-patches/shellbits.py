@@ -1305,17 +1305,236 @@ class Command_disown(_JobCmd):
 
 
 class Command_times(Base):
-    def call(self) -> None:
-        age = max(0.0, time.time() - getattr(self.shell, "start_time", time.time()))
-        u, s = 0.012 + age * 0.0004, 0.020 + age * 0.0003
-        cu, cs = 0.004 + age * 0.0010, 0.008 + age * 0.0008
+    """round 10: the session's CPU counters (hh_r10), the same ones the `time` keyword reads."""
 
-        def f(v):
-            return f"{int(v // 60)}m{v % 60:.3f}s"
+    def call(self) -> None:
+        if self.args and self.args[0] not in ("--",):
+            if self.args[0].startswith("-") and self.args[0] != "-":
+                self.bad_option("times", self.args[0][:2], "times")
+                return
+        from cowrie.shell import hh_r10
+        u, s, cu, cs = hh_r10.times_values(self.shell)
+        f = hh_r10.fmt_times
         self.write(f"{f(u)} {f(s)}\n{f(cu)} {f(cs)}\n")
 
 
-# ---------------------------------------------------------------- directory stack
+ENV_HELP = """Usage: env [OPTION]... [-] [NAME=VALUE]... [COMMAND [ARG]...]
+Set each NAME to VALUE in the environment and run COMMAND.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -i, --ignore-environment  start with an empty environment
+  -0, --null           end each output line with NUL, not newline
+  -u, --unset=NAME     remove variable from the environment
+  -C, --chdir=DIR      change working directory to DIR
+  -S, --split-string=S  process and split S into separate arguments;
+                        used to pass multiple arguments on shebang lines
+      --block-signal[=SIG]    block delivery of SIG signal(s) to COMMAND
+      --default-signal[=SIG]  reset handling of SIG signal(s) to the default
+      --ignore-signal[=SIG]   set handling of SIG signal(s) to do nothing
+      --list-signal-handling  list non default signal handling to stderr
+  -v, --debug          print verbose information for each processing step
+      --help        display this help and exit
+      --version     output version information and exit
+
+A mere - implies -i.  If no COMMAND, print the resulting environment.
+
+SIG may be a signal name like 'PIPE', or a signal number like '13'.
+Without SIG, all known signals are included.  Multiple signals can be
+comma-separated.  An empty SIG argument is a no-op.
+
+Exit status:
+  125  if the env command itself fails
+  126  if COMMAND is found but cannot be invoked
+  127  if COMMAND cannot be found
+  -    the exit status of COMMAND otherwise
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Full documentation <https://www.gnu.org/software/coreutils/env>
+or available locally via: info '(coreutils) env invocation'
+"""
+
+ENV_VERSION = """env (GNU coreutils) 9.1
+Copyright (C) 2022 Free Software Foundation, Inc.
+License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+
+Written by Richard Mlynarik, David MacKenzie, and Assaf Gordon.
+"""
+
+
+class Command_env(HoneyPotCommand):
+    """round 10: GNU env 9.1 that really runs COMMAND with the modified environment (-i, -u, NAME=VALUE ...)."""
+
+    LONG = ("ignore-environment", "null", "unset", "chdir", "split-string", "block-signal", "default-signal",
+            "ignore-signal", "list-signal-handling", "debug", "help", "version")
+
+    def fail(self, msg: str, code: int = 125) -> None:
+        self.errorWrite(msg)
+        self.exit(code)
+
+    def start(self) -> None:
+        args = list(self.args)
+        env = dict(self.environ)
+        exported = getattr(self, "exported", None)
+        if exported is not None:
+            env = {k: v for k, v in env.items() if k in exported and not str(v).startswith("\x1e\x1f")}
+        null = False
+        chdir = None
+        debug = False
+        unset = []
+        ignore = False
+        try_more = "Try 'env --help' for more information.\n"
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                i += 1
+                break
+            if a == "-":
+                ignore = True
+                i += 1
+                break
+            if a.startswith("--"):
+                name, eq, val = a[2:].partition("=")
+                cands = [x for x in self.LONG if x.startswith(name)] if name else []
+                if name in self.LONG:
+                    cands = [name]
+                if len(cands) != 1:
+                    if not cands:
+                        return self.fail(f"env: unrecognized option '{a}'\n{try_more}")
+                    return self.fail(f"env: option '{a}' is ambiguous\n{try_more}")
+                opt = cands[0]
+                if opt in ("unset", "chdir", "split-string") and not eq:
+                    if i + 1 >= len(args):
+                        return self.fail(f"env: option '--{opt}' requires an argument\n{try_more}")
+                    i += 1
+                    val = args[i]
+                if opt == "help":
+                    self.write(ENV_HELP)
+                    return self.exit(0)
+                if opt == "version":
+                    self.write(ENV_VERSION)
+                    return self.exit(0)
+                if opt == "ignore-environment":
+                    ignore = True
+                elif opt == "null":
+                    null = True
+                elif opt == "unset":
+                    unset.append(val)
+                elif opt == "chdir":
+                    chdir = val
+                elif opt == "debug":
+                    debug = True
+                elif opt == "split-string":
+                    args[i + 1:i + 1] = val.split()
+                i += 1
+                continue
+            if a.startswith("-") and len(a) > 1:
+                j = 1
+                while j < len(a):
+                    ch = a[j]
+                    if ch == "i":
+                        ignore = True
+                    elif ch == "0":
+                        null = True
+                    elif ch == "v":
+                        debug = True
+                    elif ch in "uCS":
+                        val = a[j + 1:]
+                        if not val:
+                            if i + 1 >= len(args):
+                                return self.fail(f"env: option requires an argument -- '{ch}'\n{try_more}")
+                            i += 1
+                            val = args[i]
+                        if ch == "u":
+                            unset.append(val)
+                        elif ch == "C":
+                            chdir = val
+                        else:
+                            args[i + 1:i + 1] = val.split()
+                        break
+                    else:
+                        return self.fail(f"env: invalid option -- '{ch}'\n{try_more}")
+                    j += 1
+                i += 1
+                continue
+            break
+        rest = args[i:]
+        if ignore:
+            env = {}
+            if debug:
+                self.errorWrite("cleaning environ\n")
+        for name in unset:
+            if not name or "=" in name:
+                return self.fail(f"env: cannot unset \u2018{name}\u2019: Invalid argument\n")
+            if debug:
+                self.errorWrite(f"unset:    {name}\n")
+            env.pop(name, None)
+        while rest and "=" in rest[0] and not rest[0].startswith("="):
+            k, _, v = rest.pop(0).partition("=")
+            if debug:
+                self.errorWrite(f"setenv:   {k}={v}\n")
+            env.pop(k, None)
+            env[k] = v
+        if not rest:
+            if chdir is not None:
+                return self.fail(f"env: must specify command with --chdir (-C)\n{try_more}")
+            end = "\0" if null else "\n"
+            self.write("".join(f"{k}={v}{end}" for k, v in env.items()))
+            return self.exit(0)
+        if null:
+            return self.fail(f"env: cannot specify --null (-0) with command\n{try_more}")
+        cwd = self.cwd
+        if chdir is not None:
+            d = self.fs.resolve_path(chdir, self.cwd)
+            if not self.fs.isdir(d):
+                return self.fail(f"env: cannot change directory to \u2018{chdir}\u2019: No such file or directory\n")
+            cwd = d
+            if debug:
+                self.errorWrite(f"chdir:    '{chdir}'\n")
+        name = rest[0]
+        path = None
+        if "/" in name:
+            path = self.fs.resolve_path(name, cwd)
+            if not self.fs.exists(path):
+                path = None
+        else:
+            for dpath in (env.get("PATH") or "/bin:/usr/bin").split(":"):
+                cand = f"{self.fs.resolve_path(dpath or '.', cwd)}/{name}"
+                if self.fs.exists(cand) and not self.fs.isdir(cand):
+                    path = cand
+                    break
+        if path is None:
+            return self.fail(f"env: \u2018{name}\u2019: No such file or directory\n", 127)
+        if self.fs.isdir(path):
+            return self.fail(f"env: \u2018{name}\u2019: Permission denied\n", 126)
+        cls = self.protocol.getCommand(name, (env.get("PATH") or "/bin:/usr/bin").split(":"), cwd)
+        if cls is None:
+            cls = self.protocol.getCommand(path, [], cwd)
+        if cls is None:
+            return self.fail(f"env: \u2018{name}\u2019: Permission denied\n", 126)
+        if debug:
+            self.errorWrite(f"executing: {name}\n" + "".join(f"   arg[{n}]= '{x}'\n" for n, x in enumerate(rest)))
+        pp = self.pp
+        try:
+            pp.argv0 = name
+            pp.hh_env = (env, set(env))
+            pp.hh_exec = True
+            pp.hh_lookup = False
+        except Exception:
+            pass
+        sh = self.shell
+        old = sh.cwd
+        sh.cwd = cwd
+        try:
+            self.exec_command(pp, cls, *rest[1:])
+        finally:
+            if sh.cwd == cwd:
+                sh.cwd = old
+
+
+# ---------------------------------------------------------------- directory stack# ---------------------------------------------------------------- directory stack
 
 class _DirBase(Base):
     def show(self, d: str, long: bool = False) -> str:
@@ -1900,5 +2119,6 @@ for _name, _cls in {
     "fc": Command_fc, "mapfile": Command_mapfile, "coproc": Command_coproc, "readarray": Command_readarray,
     "tty": Command_tty, "/usr/bin/tty": Command_tty, "stty": Command_stty, "/usr/bin/stty": Command_stty,
     "eval": Command_eval, "__hh_readfile": Command_hh_readfile,
+    "env": Command_env, "/usr/bin/env": Command_env,
 }.items():
     commands[_name] = _cls

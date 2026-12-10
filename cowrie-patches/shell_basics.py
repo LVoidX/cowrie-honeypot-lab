@@ -68,7 +68,7 @@ patch("src/cowrie/shell/protocol.py", [(
             self.environ["SSH_CONNECTION"] = (
                 f"{{self.realClientIP}} {{self.realClientPort}} {{self.kippoIP}} 22")
             if type(self).__name__ == "HoneyPotInteractiveProtocol":
-                self.environ["SSH_TTY"] = "/dev/pts/0"
+                self.environ["SSH_TTY"] = __import__("cowrie.shell.procdyn", fromlist=["tty_path"]).tty_path(self) or "/dev/pts/0"
         except Exception:
             pass
 '''),

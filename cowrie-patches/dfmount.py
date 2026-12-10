@@ -1,25 +1,43 @@
 """Cowrie realism patch (2026-12-10): df and mount from one table, with the borg data disk on /srv/backup and the login
 user's own /run/user/<uid> (the old static txtcmds showed /run/user/0 to mark and had no /srv/backup).
 Install as src/cowrie/commands/dfmount.py and add "dfmount" to command_modules before "netfw".
-Python commands win over realism/txtcmds/bin/{df,mount}, so those can stay as a fallback."""
+Python commands win over realism/txtcmds/bin/{df,mount}, so those can stay as a fallback.
+Round 10: GNU df 9.1 options (-B/--block-size, --output, -P, -a, -l, -t/-x, --total, env block sizes, exact errors);
+used space drifts (journal / apt / logs) and avail = size - used - the 5 % ext4 root reserve (never a round number),
+one /run/user/<uid> per user logged in right now (procdyn session registry)."""
 from __future__ import annotations
+
+import math
+import random
+import time
 
 from cowrie.shell.command import HoneyPotCommand
 
 commands = {}
 
 K = 1024
-# (source, target, fstype, size_k, used_k, options[, avail_k]); avail defaults to size - used
+ROOT_RESERVED_K = 608746 * 4  # 5 % of sda1's 12174923 4K blocks (mke2fs -m 5)
+SRV_RESERVED_K = 24021558 * 4  # 5 % of sdb1's 480431169 4K blocks
+ROOT_USED_K = 3524516  # / at boot (before journal / apt / log growth)
+# (source, target, fstype, size_k, used_k, options); avail = size - used (- reserve on ext4)
 FS = [
     ("udev", "/dev", "devtmpfs", 1995556, 0, "rw,nosuid,relatime,size=1995556k,nr_inodes=498889,mode=755,inode64"),
     ("tmpfs", "/run", "tmpfs", 405476, 548, "rw,nosuid,nodev,noexec,relatime,size=405476k,mode=755,inode64"),
-    ("/dev/sda1", "/", "ext4", 48699692, 3524516, "rw,relatime,discard,errors=remount-ro", 43000000),
+    ("/dev/sda1", "/", "ext4", 48699692, ROOT_USED_K, "rw,relatime,discard,errors=remount-ro"),
     ("tmpfs", "/dev/shm", "tmpfs", 2027360, 0, "rw,nosuid,nodev,inode64"),
     ("tmpfs", "/run/lock", "tmpfs", 5120, 0, "rw,nosuid,nodev,noexec,relatime,size=5120k,inode64"),
     ("/dev/sda15", "/boot/efi", "vfat", 126678, 11840, "rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro"),
-    ("/dev/sdb1", "/srv/backup", "ext4", 1921724676, 1131481130, "rw,noatime", 694000000),  # = lsblk/findmnt in sysextra
+    ("/dev/sdb1", "/srv/backup", "ext4", 1921724676, 1131481130, "rw,noatime"),  # = lsblk/findmnt in sysextra
     ("tmpfs", "/run/user/{uid}", "tmpfs", 405472, 0, "rw,nosuid,nodev,relatime,size=405472k,nr_inodes=101368,mode=700{uidopt},inode64"),
 ]
+# pseudo file systems in /proc/self/mountinfo order (index = position in the mount table, df -a / mount)
+PSEUDO = [(0, "sysfs", "/sys", "sysfs"), (0, "proc", "/proc", "proc"), (0, "devpts", "/dev/pts", "devpts"),
+          (2, "securityfs", "/sys/kernel/security", "securityfs"), (4, "cgroup2", "/sys/fs/cgroup", "cgroup2"),
+          (4, "pstore", "/sys/fs/pstore", "pstore"), (4, "bpf", "/sys/fs/bpf", "bpf"),
+          (4, "systemd-1", "/proc/sys/fs/binfmt_misc", "autofs"), (4, "mqueue", "/dev/mqueue", "mqueue"),
+          (4, "hugetlbfs", "/dev/hugepages", "hugetlbfs"), (4, "debugfs", "/sys/kernel/debug", "debugfs"),
+          (4, "tracefs", "/sys/kernel/tracing", "tracefs"), (4, "configfs", "/sys/kernel/config", "configfs"),
+          (4, "fusectl", "/sys/fs/fuse/connections", "fusectl"), (6, "binfmt_misc", "/proc/sys/fs/binfmt_misc", "binfmt_misc")]
 VIRT = """sysfs on /sys type sysfs (rw,nosuid,nodev,noexec,relatime)
 proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)
 udev on /dev type devtmpfs ({o_dev})
@@ -42,18 +60,86 @@ fusectl on /sys/fs/fuse/connections type fusectl (rw,nosuid,nodev,noexec,relatim
 """
 
 
-def _table(user):
-    uid = int(user.get("uid", 0)) if isinstance(user, dict) else 0
+def _boot() -> float:
+    """= protocol.boot_time() ([honeypot] boot_epoch; every session agrees)."""
+    try:
+        from cowrie.core.config import CowrieConfig
+        epoch = CowrieConfig.getint("honeypot", "boot_epoch", fallback=0)
+        if epoch > 0:
+            return float(epoch)
+    except Exception:
+        pass
+    try:
+        from cowrie.shell import procdyn
+        for s in procdyn.sessions():
+            q = s["ref"]()
+            if q is not None:
+                return float(q.boot_time())
+    except Exception:
+        pass
+    return time.time() - 3 * 86400
+
+
+def root_used_k(now: float | None = None) -> int:
+    """/ grows with the journal, apt lists and logs (~1.6 MiB a day; weekly rotation gives a little back) and wobbles
+    a few hundred KiB within minutes (journal files, apt cache, tmp). Always whole 4K blocks."""
+    now = time.time() if now is None else now
+    up = max(0.0, now - _boot())
+    week = 7 * 86400
+    grow = 1.62 * (up / 86400.0) * 1024 - 0.55 * 1024 * int(up // week)
+    jit = random.Random(int(now // 300)).randrange(-96, 480)
+    v = ROOT_USED_K + int(grow) + jit
+    return v - v % 4
+
+
+def _live_uids(user) -> list:
+    """uids with a login right now, oldest login first (pam_systemd mounts /run/user/<uid> at their first login)."""
+    me = int(user.get("uid", 0)) if isinstance(user, dict) else 0
     out = []
-    for src, tgt, t, size, used, opt, *av in FS:
-        tgt = tgt.format(uid=uid)
-        opt = opt.format(uidopt="" if uid == 0 else f",uid={uid},gid={uid}")
-        avail = av[0] if av else size - used
-        if tgt == "/srv/backup":
+    try:
+        from cowrie.shell import procdyn
+        for s in procdyn.sessions():
+            if s["uid"] not in out:
+                out.append(s["uid"])
+    except Exception:
+        pass
+    if me not in out:
+        out.append(me)
+    return out
+
+
+def _table(user, pseudo: bool = False):
+    uid = int(user.get("uid", 0)) if isinstance(user, dict) else 0
+    now = time.time()
+    uids = _live_uids(user)
+    out = []
+    for i, (src, tgt, t, size, used, opt) in enumerate(FS):
+        if "{uid}" in tgt:
+            for u in uids:
+                o = opt.format(uidopt="" if u == 0 else f",uid={u},gid={u}")
+                out.append((src, tgt.format(uid=u), t, size, 0, size, o))
+            continue
+        avail = size - used
+        if tgt == "/":
+            used = root_used_k(now)
+            avail = size - used - ROOT_RESERVED_K
+        elif tgt == "/srv/backup":
             u = _srv_usage()
             if u:  # round 9: used blocks = what the files on it add up to (du / find / ls -lR agree with df)
-                used, avail = u[0], max(0, size - u[0] - SRV_RESERVED_K)
+                used = -(-int(u[0]) // 4) * 4
+            avail = max(0, size - used - SRV_RESERVED_K)
+        elif tgt == "/run":
+            used = 548 + 4 * max(0, len(uids) - 1) + 4 * (int(now // 3600) % 3)
+            avail = size - used
         out.append((src, tgt, t, size, used, avail, opt))
+        if pseudo:
+            for pos, psrc, ptgt, ptyp in PSEUDO:
+                if pos == i:
+                    out.append((psrc, ptgt, ptyp, 0, 0, 0, "rw"))
+    if pseudo:  # sysfs / proc come before udev
+        head = [r for r in out if r[1] in ("/sys", "/proc")]
+        out = head + [r for r in out if r[1] not in ("/sys", "/proc")]
+    _ = uid
     return out
 
 
@@ -78,9 +164,6 @@ def mount_of(path: str, user=None):
     return max((r for r in rows if path == r[1] or path.startswith(r[1].rstrip("/") + "/")), key=lambda r: len(r[1]))
 
 
-SRV_RESERVED_K = 1921724676 - 1131481130 - 694000000  # ext4 root reserve of sdb1 (unchanged by usage)
-
-
 def _srv_usage():
     try:
         from cowrie.commands import fsview
@@ -100,11 +183,14 @@ def inodes(target: str, fstype: str, size_k: int):
         u = _srv_usage()
         if u:
             return (INODES[target][0], u[1])
+    if target == "/":  # files come and go with the same drift as the blocks
+        tot, used = INODES[target]
+        return (tot, used + (root_used_k() - ROOT_USED_K) // 24)
     if target in INODES:
         return INODES[target]
     if target.startswith("/run/user/"):
         return (101368, 4)
-    return (0, 0) if fstype in ("proc", "sysfs", "devpts") else (max(1, size_k // 4), 1)
+    return (0, 0) if fstype not in ("tmpfs", "devtmpfs", "ext4", "vfat") else (max(1, size_k // 4), 1)
 
 
 def statfs(path: str, user=None, host: str = "") -> dict:
@@ -122,126 +208,495 @@ def statfs(path: str, user=None, host: str = "") -> dict:
 
 
 def _human(k, si=False):
+    """gnulib human_readable(autoscale, ceiling, suppress nothing) of k KiB: 1023M, 4.0K, 47G, 1.1G."""
     b = float(k) * K
     base = 1000.0 if si else 1024.0
-    for unit in ("", "K", "M", "G", "T", "P"):
-        if b < base or unit == "P":
-            break
+    units = ("", "k" if si else "K", "M", "G", "T", "P", "E")
+    i = 0
+    while b >= base and i < len(units) - 1:
         b /= base
-    if unit == "":
+        i += 1
+    if i == 0:
         return str(int(b))
-    # GNU rounds up, one decimal below 10
-    import math
     if b < 10:
-        v = math.ceil(b * 10) / 10
-        return (f"{v:.1f}" if v < 10 else f"{math.ceil(v):.0f}") + unit
-    return f"{math.ceil(b):.0f}" + unit
+        v = math.ceil(b * 10 - 1e-9) / 10
+        if v >= 10:
+            return f"{math.ceil(v):.0f}" + units[i]
+        return f"{v:.1f}" + units[i]
+    v = math.ceil(b - 1e-9)
+    if v >= base and i < len(units) - 1:
+        return "1.0" + units[i + 1]
+    return f"{v:.0f}" + units[i]
+
+
+# ------------------------------------------------------------------------------------------------ GNU df 9.1
+FIELDS = ["source", "fstype", "itotal", "iused", "iavail", "ipcent", "size", "used", "avail", "pcent", "file", "target"]
+FIELD_W = {"source": 14, "fstype": 4, "itotal": 5, "iused": 5, "iavail": 5, "ipcent": 4, "size": 5, "used": 5,
+           "avail": 5, "pcent": 4, "file": 0, "target": 0}
+LEFT = ("source", "fstype", "file", "target")
+LONGOPTS = {"all": 0, "block-size": 1, "inodes": 0, "human-readable": 0, "si": 0, "local": 0, "output": 2,
+            "portability": 0, "print-type": 0, "sync": 0, "no-sync": 0, "total": 0, "type": 1, "exclude-type": 1,
+            "help": 0, "version": 0}
+SUFFIX = "KMGTPEZY"
+DF_HELP = """Usage: df [OPTION]... [FILE]...
+Show information about the file system on which each FILE resides,
+or all file systems by default.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -a, --all             include pseudo, duplicate, inaccessible file systems
+  -B, --block-size=SIZE  scale sizes by SIZE before printing them; e.g.,
+                           '-BM' prints sizes in units of 1,048,576 bytes;
+                           see SIZE format below
+  -h, --human-readable  print sizes in powers of 1024 (e.g., 1023M)
+  -H, --si              print sizes in powers of 1000 (e.g., 1.1G)
+  -i, --inodes          list inode information instead of block usage
+  -k                    like --block-size=1K
+  -l, --local           limit listing to local file systems
+      --no-sync         do not invoke sync before getting usage info (default)
+      --output[=FIELD_LIST]  use the output format defined by FIELD_LIST,
+                               or print all fields if FIELD_LIST is omitted.
+  -P, --portability     use the POSIX output format
+      --sync            invoke sync before getting usage info
+      --total           elide all entries insignificant to available space,
+                          and produce a grand total
+  -t, --type=TYPE       limit listing to file systems of type TYPE
+  -T, --print-type      print file system type
+  -x, --exclude-type=TYPE   limit listing to file systems not of type TYPE
+  -v                    (ignored)
+      --help        display this help and exit
+      --version     output version information and exit
+
+Display values are in units of the first available SIZE from --block-size,
+and the DF_BLOCK_SIZE, BLOCK_SIZE and BLOCKSIZE environment variables.
+Otherwise, units default to 1024 bytes (or 512 if POSIXLY_CORRECT is set).
+
+The SIZE argument is an integer and optional unit (example: 10K is 10*1024).
+Units are K,M,G,T,P,E,Z,Y (powers of 1024) or KB,MB,... (powers of 1000).
+Binary prefixes can be used, too: KiB=K, MiB=M, and so on.
+
+FIELD_LIST is a comma-separated list of columns to be included.  Valid
+field names are: 'source', 'fstype', 'itotal', 'iused', 'iavail', 'ipcent',
+'size', 'used', 'avail', 'pcent', 'file' and 'target' (see info page).
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/df>
+or available locally via: info '(coreutils) df invocation'
+"""
+DF_VERSION = """df (GNU coreutils) 9.1
+Copyright (C) 2022 Free Software Foundation, Inc.
+License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+
+Written by Torbjorn Granlund, David MacKenzie, and Paul Eggert.
+"""
+PSEUDO_TYPES = {"sysfs", "proc", "devpts", "securityfs", "cgroup2", "pstore", "bpf", "autofs", "mqueue", "hugetlbfs",
+                "debugfs", "tracefs", "configfs", "fusectl", "binfmt_misc"}
+
+
+class DfError(Exception):
+    def __init__(self, msg: str, usage: bool = False):
+        super().__init__(msg)
+        self.usage = usage
+
+
+def parse_block_size(spec: str):
+    """gnulib human_options -> (human: 'human'|'si'|None, block size in bytes, flags {'group','b1024','B'}).
+    Raises ValueError (invalid) / OverflowError (too large)."""
+    s = spec
+    fl = set()
+    if s.startswith("'"):
+        fl.add("group")
+        s = s[1:]
+    if s == "human-readable":
+        return "human", 1, fl
+    if s == "si":
+        return "si", 1, fl
+    i = 0
+    while i < len(s) and s[i].isdigit():
+        i += 1
+    num, suf = s[:i], s[i:]
+    if not num and not suf:
+        raise ValueError
+    n = int(num) if num else 1
+    mult = 1
+    if suf:
+        c, rest = suf[0], suf[1:]
+        if c in "bc" and not rest:
+            mult = 512 if c == "b" else 1
+        elif c == "B" and not rest:
+            mult = 1
+        elif c.upper() in SUFFIX or c == "k":
+            p = SUFFIX.index(c.upper()) + 1
+            if rest == "":
+                mult = 1024 ** p
+                fl.add("b1024")
+            elif rest == "iB":
+                mult = 1024 ** p
+                fl.update(("b1024", "B"))
+            elif rest == "B":
+                mult = 1000 ** p
+                fl.add("B")
+            else:
+                raise ValueError
+        else:
+            raise ValueError
+    v = n * mult
+    if v == 0:
+        raise ValueError
+    if v > 2 ** 64 - 1:
+        raise OverflowError
+    return None, v, fl
+
+
+def size_header(bs: int, fl=frozenset()) -> str:
+    """df get_header(): '1K' / '1M' / '1kB' / '512B' / '4K' / '1KiB' for the size column (+ '-blocks')."""
+    q1000 = q1024 = bs
+    while True:
+        d1000 = q1000 % 1000 == 0
+        q1000 //= 1000
+        d1024 = q1024 % 1024 == 0
+        q1024 //= 1024
+        if not (d1000 and d1024):
+            break
+    b1024 = "b1024" in fl
+    if d1024 and not d1000:
+        b1024 = True
+    if d1000 and not d1024:
+        b1024 = False
+    suffix_b = "B" in fl or not b1024
+    base = 1024 if b1024 else 1000
+    v = float(bs)
+    i = 0
+    units = ["", "k" if base == 1000 else "K", "M", "G", "T", "P", "E", "Z", "Y"]
+    while v >= base and i < len(units) - 1:
+        v /= base
+        i += 1
+    if i == 0:
+        txt = str(int(v))
+    elif v < 10:
+        v1 = math.ceil(v * 10 - 1e-9) / 10
+        txt = str(int(v1)) if v1 == int(v1) else f"{v1:.1f}"
+    else:
+        txt = f"{math.ceil(v - 1e-9):.0f}"
+    unit = units[i]
+    if suffix_b:
+        unit += "iB" if (b1024 and i) else "B"
+    return txt + unit
+
+
+def _scaled(k: int, bs: int, group: bool = False) -> str:
+    v = -(-(k * K) // bs)  # df rounds up
+    return f"{v:,}" if group else str(v)
 
 
 class Command_df(HoneyPotCommand):
     def call(self):
-        human = si = typ = want_i = total = False
-        only_t = []
-        paths = []
+        try:
+            self._df()
+        except DfError as e:
+            self.errorWrite(f"df: {e}\n")
+            if e.usage:
+                self.errorWrite("Try 'df --help' for more information.\n")
+            self.exit_code = 1  # noqa
+
+    def _env(self, name):
+        try:
+            return self.environ.get(name)
+        except Exception:
+            return None
+
+    def _df(self):
+        human = None  # "human" | "si"
+        bs = None
+        group = False
+        bsfl: set = set()
+        posix = typ = want_i = total = show_all = False
+        output = None
+        only_t: list = []
+        excl_t: list = []
+        files: list = []
         args = list(self.args)
-        while args:
-            a = args.pop(0)
-            if a in ("-h", "--human-readable"):
-                human = True
-            elif a in ("-H", "--si"):
-                si = True
-            elif a in ("-T", "--print-type"):
-                typ = True
-            elif a in ("-i", "--inodes"):
-                want_i = True
-            elif a in ("--total",):
-                total = True
-            elif a in ("-k", "-P", "--portability", "-a", "--all", "-l", "--local", "-x"):
-                if a == "-x" and args:
-                    args.pop(0)
-            elif a.startswith("-t") or a.startswith("--type="):
-                v = a[2:] if a.startswith("-t") and len(a) > 2 else (a.split("=", 1)[1] if "=" in a else (args.pop(0) if args else ""))
-                only_t.append(v)
-            elif a == "--help":
-                self.write("Usage: df [OPTION]... [FILE]...\nShow information about the file system on which each FILE resides,\nor all file systems by default.\n")
-                return
-            elif a == "--version":
-                self.write("df (GNU coreutils) 9.1\n")
-                return
-            elif a.startswith("-") and len(a) > 1:
-                for ch in a[1:]:
-                    if ch == "h":
-                        human = True
-                    elif ch == "T":
-                        typ = True
-                    elif ch == "i":
-                        want_i = True
-                    elif ch == "H":
-                        si = True
-                    elif ch in "kPalx":
-                        pass
-                    else:
-                        self.errorWrite(f"df: invalid option -- '{ch}'\nTry 'df --help' for more information.\n")
-                        self.exit_code = 1  # noqa
-                        return
-            else:
-                paths.append(a)
-        rows = _table(self.user if hasattr(self, "user") else {})
-        rc = 0
-        if paths:
-            sel = []
-            for p in paths:
-                full = self.fs.resolve_path(p, self.cwd)
-                if not self.fs.exists(full):
-                    self.errorWrite(f"df: {p}: No such file or directory\n")
-                    rc = 1
-                    continue
-                best = max((r for r in rows if full == r[1] or full.startswith(r[1].rstrip("/") + "/")), key=lambda r: len(r[1]))
-                sel.append(best)
-            rows = sel
-        if only_t:
-            rows = [r for r in rows if r[2] in only_t]
-        hdr = ["Filesystem"] + (["Type"] if typ else [])
-        if want_i:
-            hdr += ["Inodes", "IUsed", "IFree", "IUse%"]
-        else:
-            hdr += ["Size" if (human or si) else "1K-blocks", "Used", "Avail" if (human or si) else "Available", "Use%"]
-        hdr += ["Mounted on"]
-        lines = []
-        tot = [0, 0, 0]
-        for src, tgt, t, size, used, avail, _ in rows:
-            line = [src] + ([t] if typ else [])
+        opts_done = False
+
+        def set_bs(val, optname):
+            nonlocal human, bs, group
+            try:
+                h, b, g = parse_block_size(val)
+            except OverflowError:
+                raise DfError(f"{optname} argument '{val}' too large")
+            except ValueError:
+                raise DfError(f"invalid {optname} argument '{val}'")
+            human, bs, group = h, b, "group" in g
+            bsfl.clear()
+            bsfl.update(g)
+
+        def set_output(val):
+            nonlocal output
             if want_i:
-                ino, iu = inodes(tgt, t, size)  # = stat -f
-                line += [str(ino), str(iu), str(ino - iu), f"{-(-iu * 100 // ino)}%" if ino else "-"]
-            else:
-                tot = [tot[0] + size, tot[1] + used, tot[2] + avail]
-                pct = f"{-(-used * 100 // (used + avail))}%" if (used + avail) else "-"
-                if human or si:
-                    line += [_human(size, si), _human(used, si) if used else "0", _human(avail, si), pct]
+                raise DfError("options -i and --output are mutually exclusive", usage=True)
+            if posix:
+                raise DfError("options -P and --output are mutually exclusive", usage=True)
+            if typ:
+                raise DfError("options -T and --output are mutually exclusive", usage=True)
+            output = list(output or [])
+            names = FIELDS if val is None else val.split(",")
+            for n in names:
+                if n not in FIELDS:
+                    raise DfError(f"option --output: field '{n}' unknown", usage=True)
+                if n in output:
+                    raise DfError(f"option --output: field '{n}' used more than once", usage=True)
+                output.append(n)
+
+        i = 0
+        while i < len(args):
+            a = args[i]
+            i += 1
+            if opts_done or a == "-" or not a.startswith("-"):
+                files.append(a)
+                continue
+            if a == "--":
+                opts_done = True
+                continue
+            if a.startswith("--"):
+                name, eq, val = a[2:].partition("=")
+                hits = [o for o in LONGOPTS if o.startswith(name)]
+                if name in LONGOPTS:
+                    hits = [name]
+                if not hits:
+                    raise DfError(f"unrecognized option '{a}'", usage=True)
+                if len(hits) > 1:
+                    raise DfError(f"option '{a}' is ambiguous; possibilities:" + "".join(f" '--{h}'" for h in hits),
+                                  usage=True)
+                o = hits[0]
+                kind = LONGOPTS[o]
+                if kind == 0 and eq:
+                    raise DfError(f"option '--{o}' doesn't allow an argument", usage=True)
+                if kind == 1 and not eq:
+                    if i >= len(args):
+                        raise DfError(f"option '--{o}' requires an argument", usage=True)
+                    val = args[i]
+                    i += 1
+                if o == "help":
+                    self.write(DF_HELP)
+                    return
+                if o == "version":
+                    self.write(DF_VERSION)
+                    return
+                if o == "all":
+                    show_all = True
+                elif o == "block-size":
+                    set_bs(val, "--block-size")
+                elif o == "inodes":
+                    if output is not None:
+                        raise DfError("options -i and --output are mutually exclusive", usage=True)
+                    want_i = True
+                elif o == "human-readable":
+                    human, bs = "human", 1
+                elif o == "si":
+                    human, bs = "si", 1
+                elif o == "portability":
+                    if output is not None:
+                        raise DfError("options -P and --output are mutually exclusive", usage=True)
+                    posix = True
+                elif o == "print-type":
+                    if output is not None:
+                        raise DfError("options -T and --output are mutually exclusive", usage=True)
+                    typ = True
+                elif o == "output":
+                    set_output(val if eq else None)
+                elif o == "total":
+                    total = True
+                elif o == "type":
+                    only_t.append(val)
+                elif o == "exclude-type":
+                    excl_t.append(val)
+                continue
+            j = 1
+            while j < len(a):
+                c = a[j]
+                j += 1
+                if c in "BtxF":
+                    if j < len(a):
+                        val = a[j:]
+                    elif i < len(args):
+                        val = args[i]
+                        i += 1
+                    else:
+                        raise DfError(f"option requires an argument -- '{c}'", usage=True)
+                    j = len(a)
+                    if c == "B":
+                        set_bs(val, "-B")
+                    elif c in "tF":
+                        only_t.append(val)
+                    else:
+                        excl_t.append(val)
+                elif c == "a":
+                    show_all = True
+                elif c == "i":
+                    if output is not None:
+                        raise DfError("options -i and --output are mutually exclusive", usage=True)
+                    want_i = True
+                elif c == "h":
+                    human, bs = "human", 1
+                elif c == "H":
+                    human, bs = "si", 1
+                elif c == "k":
+                    human, bs, group = None, 1024, False
+                elif c == "m":
+                    human, bs, group = None, 1024 * 1024, False
+                elif c == "P":
+                    if output is not None:
+                        raise DfError("options -P and --output are mutually exclusive", usage=True)
+                    posix = True
+                elif c == "T":
+                    if output is not None:
+                        raise DfError("options -T and --output are mutually exclusive", usage=True)
+                    typ = True
+                elif c in "lv":
+                    pass
                 else:
-                    line += [str(size), str(used), str(avail), pct]
-            lines.append(line + [tgt])
-        if total and not want_i:
-            pct = f"{-(-tot[1] * 100 // (tot[1] + tot[2]))}%"
-            f = (lambda v: _human(v, si)) if (human or si) else str
-            lines.append(["total"] + (["-"] if typ else []) + [f(tot[0]), f(tot[1]), f(tot[2]), pct, "-"])
-        if not lines and paths:
-            self.exit_code = rc  # noqa
+                    raise DfError(f"invalid option -- '{c}'", usage=True)
+        for t in only_t:
+            if t in excl_t:
+                raise DfError(f"file system type '{t}' both selected and excluded")
+        if bs is None:
+            for env, nm in (("DF_BLOCK_SIZE", "DF_BLOCK_SIZE"), ("BLOCK_SIZE", "BLOCK_SIZE"), ("BLOCKSIZE", "BLOCKSIZE")):
+                v = self._env(env)
+                if v:
+                    try:
+                        human, bs, g = parse_block_size(v)
+                        group = "group" in g
+                        bsfl.update(g)
+                        break
+                    except (ValueError, OverflowError):
+                        continue
+            if bs is None:
+                bs = 512 if self._env("POSIXLY_CORRECT") is not None else 1024
+
+        # ---- which file systems
+        rows = _table(self.user if isinstance(getattr(self, "user", None), dict) else {}, pseudo=True)
+        sel = []
+        errs = False
+        if files:
+            for f in files:
+                full = self.fs.resolve_path(f, self.cwd)
+                if not self.fs.exists(full):
+                    self.errorWrite(f"df: {f}: No such file or directory\n")
+                    errs = True
+                    continue
+                dev = next((r for r in rows if r[0] == full and r[0].startswith("/dev/")), None)
+                if dev is None:
+                    cands = [r for r in rows if full == r[1] or full.startswith(r[1].rstrip("/") + "/")]
+                    if not show_all:
+                        cands = [r for r in cands if r[2] not in PSEUDO_TYPES] or cands
+                    dev = max(cands, key=lambda r: len(r[1]))
+                sel.append((dev, f))
+        else:
+            seen = set()
+            for r in rows:
+                if not show_all:
+                    if r[2] in PSEUDO_TYPES or r[3] == 0 and r[2] not in ("tmpfs", "devtmpfs"):
+                        continue
+                    if r[1] in seen:
+                        continue
+                seen.add(r[1])
+                sel.append((r, "-"))
+        if only_t:
+            sel = [x for x in sel if x[0][2] in only_t]
+        if excl_t:
+            sel = [x for x in sel if x[0][2] not in excl_t]
+        if not sel:
+            if not errs:
+                raise DfError("no file systems processed")
+            self.exit_code = 1  # noqa
             return
-        allr = [hdr] + lines
-        mins = {"Filesystem": 14, "Use%": 4, "IUse%": 5, "Type": 4}
-        w = [max([len(r[i]) for r in allr] + [mins.get(hdr[i], 5 if (human or si) else 9)]) for i in range(len(hdr))]
+
+        # ---- columns
+        if output is not None:
+            cols = output
+        elif want_i:
+            cols = ["source"] + (["fstype"] if typ else []) + ["itotal", "iused", "iavail", "ipcent", "target"]
+        else:
+            cols = ["source"] + (["fstype"] if typ else []) + ["size", "used", "avail", "pcent", "target"]
+        mode = "output" if output is not None else ("posix" if posix else "default")
+
+        def header(c):
+            if c == "size":
+                if human:
+                    return "Size"
+                if mode == "posix":
+                    return f"{bs}-blocks"
+                return size_header(bs, bsfl) + "-blocks"
+            if c == "avail":
+                return "Available" if (mode in ("default", "posix") and not human) else "Avail"
+            if c == "pcent":
+                return "Capacity" if mode == "posix" else "Use%"
+            return {"source": "Filesystem", "fstype": "Type", "itotal": "Inodes", "iused": "IUsed",
+                    "iavail": "IFree", "ipcent": "IUse%", "used": "Used", "file": "File",
+                    "target": "Mounted on"}[c]
+
+        def blk(k):
+            if human:
+                return _human(k, human == "si")
+            return _scaled(k, bs, group)
+
+        def inum(n):
+            if human:
+                b = float(n)
+                base = 1000.0 if human == "si" else 1024.0
+                units = ("", "k" if human == "si" else "K", "M", "G", "T")
+                j = 0
+                while b >= base and j < len(units) - 1:
+                    b /= base
+                    j += 1
+                if j == 0:
+                    return str(int(b))
+                return (f"{math.ceil(b * 10 - 1e-9) / 10:.1f}" if b < 10 else f"{math.ceil(b - 1e-9):.0f}") + units[j]
+            return f"{n:,}" if group else str(n)
+
+        def pct(u, a):
+            if u + a == 0:
+                return "-"
+            return f"{-(-(u * 100) // (u + a))}%"
+
+        lines = []
+        tot = dict(size=0, used=0, avail=0, ino=0, iu=0, ifree=0)
+        for (src, tgt, t, size, used, avail, _o), farg in sel:
+            ino, iu = inodes(tgt, t, size)
+            if size:
+                tot["size"] += size
+                tot["used"] += used
+                tot["avail"] += avail
+            tot["ino"] += ino
+            tot["iu"] += iu
+            tot["ifree"] += ino - iu
+            cell = {"source": src, "fstype": t, "itotal": inum(ino), "iused": inum(iu), "iavail": inum(ino - iu),
+                    "ipcent": pct(iu, ino - iu), "size": blk(size), "used": blk(used), "avail": blk(avail),
+                    "pcent": pct(used, avail), "file": farg, "target": tgt}
+            lines.append([cell[c] for c in cols])
+        if total:
+            cell = {"source": "total", "fstype": "-", "itotal": inum(tot["ino"]), "iused": inum(tot["iu"]),
+                    "iavail": inum(tot["ifree"]), "ipcent": pct(tot["iu"], tot["ifree"]), "size": blk(tot["size"]),
+                    "used": blk(tot["used"]), "avail": blk(tot["avail"]), "pcent": pct(tot["used"], tot["avail"]),
+                    "file": "-", "target": "-"}
+            lines.append([cell[c] for c in cols])
+        allr = [[header(c) for c in cols]] + lines
+        w = [max([len(r[k]) for r in allr] + [FIELD_W[c]]) for k, c in enumerate(cols)]
+        out = []
         for r in allr:
             cells = []
-            for i, c in enumerate(r):
-                if i == len(r) - 1:
-                    cells.append(c)
-                elif i == 0 or (typ and i == 1):
-                    cells.append(c.ljust(w[i]))
+            for k, c in enumerate(r):
+                last = k == len(r) - 1
+                if cols[k] in LEFT:
+                    cells.append(c if last else c.ljust(w[k]))
                 else:
-                    cells.append(c.rjust(w[i]))
-            self.write(" ".join(cells).rstrip() + "\n")
+                    cells.append(c.rjust(w[k]))
+            out.append(" ".join(cells) + "\n")
+        self.write("".join(out))
+        if errs:
+            self.exit_code = 1  # noqa
 
 
 class Command_mount(HoneyPotCommand):
@@ -262,8 +717,9 @@ class Command_mount(HoneyPotCommand):
         for tgt in ("/boot/efi", "/srv/backup"):
             r = rows[tgt]
             extra.append(f"{r[0]} on {tgt} type {r[2]} ({r[6]}{',errors=remount-ro' if r[2] == 'ext4' and 'errors' not in r[6] else ''})\n")
-        ru = [r for t, r in rows.items() if t.startswith("/run/user/")][0]
-        extra.append(f"tmpfs on {ru[1]} type tmpfs ({ru[6]})\n")
+        for t, ru in rows.items():  # round 10: one per user logged in now, in login order
+            if t.startswith("/run/user/"):
+                extra.append(f"tmpfs on {ru[1]} type tmpfs ({ru[6]})\n")
         out = txt + "".join(extra)
         if only:
             out = "".join(l + "\n" for l in out.splitlines() if f" type {only} " in l)

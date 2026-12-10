@@ -817,7 +817,13 @@ class Command_sudo(HoneyPotCommand):
             pass
 
     def _jtty(self) -> str:
-        return "pts/0" if self._has_tty() else "unknown"
+        if not self._has_tty():
+            return "unknown"
+        try:
+            from cowrie.shell import procdyn as _pd
+            return _pd.tty_of(self.protocol)
+        except Exception:
+            return "pts/0"
 
     def _jcmd(self) -> str:
         if self.login or self.shell:

@@ -93,6 +93,12 @@ sudo -u cowrie cowrie-env/bin/python patches/shell_r8.py
 # errors, assoc arrays, eval, $(< f), bash 5.2 arithmetic (hh_r9.py runtime + shell_r9.py edits)
 install -o cowrie -g cowrie -m 644 patches/hh_r9.py src/cowrie/shell/hh_r9.py
 sudo -u cowrie cowrie-env/bin/python patches/shell_r9.py
+# round 10 (shell): time slicing (no session blocks the reactor), paced fast loops, CPU accounting for time/times,
+# exported-only environments (env -i/-u, A=1 cmd), hash, /bin/sh = dash 0.5.12, session fd/job registry for /proc
+# (hh_r10.py runtime + its own __main__ edits to honeypot/command/protocol/bashparse/script)
+install -o cowrie -g cowrie -m 644 patches/hh_r10.py src/cowrie/shell/hh_r10.py
+sudo -u cowrie cowrie-env/bin/python patches/hh_r10.py
+sudo -u cowrie env PYTHONPATH=src cowrie-env/bin/python -c "import cowrie.shell.hh_r10, cowrie.shell.honeypot; print('r10 imports ok')"
 for m in fsview shellbits fmtcmds sysextra dfmount sudofix fileident mawk textfix binstubs devices killfix persist pyeval perleval pyperl r8cmds; do  # binstubs: every /usr/bin + /usr/sbin program
   install -o cowrie -g cowrie -m 644 patches/$m.py src/cowrie/commands/$m.py
   grep -q "\"$m\"" src/cowrie/commands/__init__.py || sed -i "s/^    \"netfw\",/    \"$m\",  # lab realism patch\n    \"netfw\",/" src/cowrie/commands/__init__.py
