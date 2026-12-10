@@ -2251,6 +2251,9 @@ def _live(cmd: HoneyPotCommand, prog: str = "w") -> list:
     now = time.time()
     pd = _pd()
     rows = []
+    # WHAT = this process's command line as typed (`/usr/bin/w -h`). HoneyPotCommand has no `.name`: an interim
+    # build (deployed 2026-12-10 17:46-17:47 UTC) read cmd.name here and crashed `who` with an AttributeError.
+    prog = str(getattr(getattr(cmd, "pp", None), "argv0", None) or prog)
     for s in (pd.sessions() if pd is not None else []):
         q = s["ref"]()
         if q is None or s["pts"] is None:

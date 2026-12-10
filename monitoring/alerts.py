@@ -78,7 +78,7 @@ def muted_summary():
 class _Own(tuple):
     def __contains__(self, ip):
         return str(ip or "").startswith(tuple(self))
-OWN_IPS = _Own(("198.51.100.7", "203.0.113.20", "198.51.100.8") + tuple(f"198.18.{i}." for i in range( 0, 16)))  # the owner home, hub, school eduroam 198.18.0.0/20  # the owner's home + the hub itself
+OWN_IPS = _Own(("198.51.100.7", "203.0.113.20", "198.51.100.8", "198.51.100.9") + tuple(f"198.18.{i}." for i in range( 0, 16)))  # the owner home, hub, school eduroam 198.18.0.0/20  # the owner's home + the hub itself
 DOWN_AFTER = 15  # failed 2-min runs (= 30 min) before "honeypot unreachable"
 try:
     r = subprocess.run(SSH + [f"events {st['since']:.6f}"], capture_output=True, text=True, timeout=60)

@@ -193,3 +193,7 @@ Three parallel agents (shell / filesystem / logs+system), each with its own file
   identity for a debian-12-genericcloud image on OCI (resolv.conf 169.254.169.254 + oraclevcn search, /var/lib/cloud,
   cloud-init logs/units), getent hosts/ahosts, journalctl as non-adm = own journal + Hint, `seq` fast, login scan no
   longer blocks, canary surroundings de-staged (tokens unchanged, visitorlog trail untouched).
+- 10b (loose ends): curl/wget to 169.254.169.254 emulate OCI IMDSv2 locally (403 without `Authorization: Bearer
+  Oracle`, instance/vnics/identity docs that match cloud-init.log; v1 404; never proxied), one shared per-shell
+  rlimit table (ulimit/prlimit//proc/self/limits/python resource agree), `time` charges python/perl CPU, real
+  background jobs for sleep/tail -f/ping/yes/endless loops (jobs, kill %N, wait, fg, nohup).

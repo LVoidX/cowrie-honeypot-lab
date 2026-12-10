@@ -1146,9 +1146,11 @@ def job_marks(jobs):
 def job_state(job, now=None):
     now = time.time() if now is None else now
     if job["end"] is not None and job["end"] <= now:
+        if job.get("sig"):
+            return _SIGNAMES.get(job["sig"], f"Signal {job['sig']}")
         st = job["status"]
         return "Done" if st == 0 else f"Exit {st}"
-    return "Running"
+    return job.get("stopped") or "Running"
 
 
 def job_line(job, mark, state, with_pid=False):
@@ -1176,7 +1178,12 @@ def notify(shell):
         keep = []
         for j in jobs:
             st = job_state(j, now)
-            if st != "Running":
+            if st.startswith("Stopped"):
+                if not j.get("stop_told"):
+                    out += job_line(j, marks.get(j["n"], " "), st)
+                    j["stop_told"] = True
+                keep.append(j)
+            elif st != "Running":
                 out += job_line(j, marks.get(j["n"], " "), st)
             else:
                 keep.append(j)
@@ -1188,10 +1195,264 @@ def notify(shell):
 
 
 _SLEEP = re.compile(r"^(?:nohup\s+)?(?:/usr/bin/|/bin/)?sleep\s+(\d+(?:\.\d+)?)([smhd]?)$")
+_SLEEP_INF = re.compile(r"^(?:nohup\s+)?(?:/usr/bin/|/bin/)?sleep\s+(?:inf|infinity)$")
+# round 10b: the shell has ONE command stack, so a real asynchronous child (still running while the prompt is back)
+# is not possible without rewriting cowrie's input routing. Known long-running programs are emulated instead: the job
+# gets a pid, a ps row, `jobs`/`kill`/`wait`/`fg` see it, and only its observable start-up (tail's first lines,
+# ping's PING line, nohup's notice) is produced. Anything else still runs to completion before the prompt returns.
+_SIGNAMES = {1: "Hangup", 2: "Interrupt", 3: "Quit", 4: "Illegal instruction", 5: "Trace/breakpoint trap",
+             6: "Aborted", 7: "Bus error", 8: "Floating point exception", 9: "Killed", 10: "User defined signal 1",
+             11: "Segmentation fault", 12: "User defined signal 2", 13: "Broken pipe", 14: "Alarm clock",
+             15: "Terminated", 16: "Stack fault", 24: "CPU time limit exceeded", 25: "File size limit exceeded",
+             26: "Virtual timer expired", 27: "Profiling timer expired", 29: "I/O possible", 30: "Power failure",
+             31: "Bad system call"}
+_SIG_IGNORED = (17, 18, 23, 28)  # CHLD CONT URG WINCH: default action is ignore
+_SIG_STOP = {19: "Stopped (signal)", 20: "Stopped", 21: "Stopped (tty input)", 22: "Stopped (tty output)"}
+
+
+def kill_job(job, sig: int) -> bool:
+    """Deliver `sig` to an emulated background job (kill %N / kill PID / pkill). True = it changed state."""
+    now = time.time()
+    if sig == 0 or (job.get("end") is not None and job["end"] <= now):
+        return False
+    if sig == 18:
+        job.pop("stopped", None)
+        job.pop("stop_told", None)
+        return True
+    if sig in _SIG_IGNORED:
+        return False
+    if sig in _SIG_STOP:
+        job["stopped"] = _SIG_STOP[sig]
+        return True
+    job["sig"] = sig
+    job["status"] = 128 + sig
+    job["end"] = now
+    job.pop("stopped", None)
+    cb = job.pop("on_kill", None)
+    if cb is not None:
+        try:
+            cb()
+        except Exception:
+            pass
+    return True
+
+
+def kill_pid(proto, pid: int, sig: int) -> bool:
+    """kill_job() for whichever shell of this session owns background job `pid` (pkill, /usr/bin/kill)."""
+    for sh in list(getattr(proto, "cmdstack", None) or []):
+        for j in list(sh.__dict__.get("hh_jobs") or []):
+            if isinstance(j, dict) and j.get("pid") == pid:
+                return kill_job(j, sig)
+    return False
+
+
+def _words(cmdobj) -> list:
+    """[(kind, text)] of a bashparse Command: ("w", word source) / ("op", redirection operator)."""
+    out = []
+    line = getattr(cmdobj, "line", "") or ""
+    for it in getattr(cmdobj, "items", None) or []:
+        if isinstance(it, str):
+            out.append(("op", it))
+            continue
+        try:
+            out.append(("w", line[it.meta.start_pos:it.meta.end_pos]))
+        except Exception:
+            out.append(("w", "?"))
+    return out
+
+
+def _split_redirs(ws, raw=None):
+    """(argv words, {fd: target}) from _words(): `> /dev/null`, `2>&1`, `&> f` ...; `raw` collects the redirections'
+    source text and the source of every argv word ({"argv": [...], "redir": [...]}) for re-running them."""
+    argv, red = [], {}
+    i = 0
+    while i < len(ws):
+        k, t = ws[i]
+        if k == "op":
+            tgt = ws[i + 1][1] if i + 1 < len(ws) else ""
+            if raw is not None:
+                raw["redir"].append(f"{t}{tgt}" if t.endswith("&") else f"{t} {tgt}")
+            i += 2
+            m = re.match(r"^(\d*)(>>|>&|&>>|&>|>\||>|<<<|<<-|<<|<&|<)$", t)
+            if not m:
+                continue
+            fd, op = m.group(1), m.group(2)
+            if op in ("&>", "&>>"):
+                red[1] = red[2] = tgt
+            elif op in (">", ">>", ">|"):
+                red[int(fd or 1)] = tgt
+            elif op == ">&":
+                n = int(fd or 1)
+                red[n] = red.get(int(tgt), "tty") if tgt.isdigit() else tgt
+            elif op in ("<", "<&", "<<<", "<<", "<<-"):
+                red[int(fd or 0)] = "<"
+            continue
+        argv.append(_unq(t))
+        if raw is not None:
+            raw["argv"].append(t)
+        i += 1
+    return argv, red
+
+
+def _unq(w: str) -> str:
+    if len(w) >= 2 and w[0] == w[-1] and w[0] in "'\"":
+        return w[1:-1]
+    return w
+
+
+def _assignment(w: str) -> bool:
+    return bool(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w))
+
+
+def _endless_py(code: str) -> bool:
+    return bool(re.search(r"\bwhile\s*\(?\s*(True|1)\s*\)?\s*:", code)) and not re.search(r"\b(break|return|exit|_exit|raise)\b", code)
+
+
+def _endless_pl(code: str) -> bool:
+    return bool(re.search(r"\bwhile\s*\(\s*(1|!0)?\s*\)|\bfor\s*\(\s*;\s*;\s*\)|\bwhile\s*\(\s*1\s*\)", code)) and \
+        not re.search(r"\b(last|exit|die|return)\b", code)
+
+
+def _classify(shell, command):
+    """What an emulated background job does: None (run it the normal way) or a dict
+    {"argv", "end" (None = until killed), "stat", "first" (text to run now for its output), "fail_ok"}."""
+    try:
+        from cowrie.shell.bashparse import Command as _Cmd, WhileClause as _While
+    except Exception:
+        return None
+    if isinstance(command, _While):
+        cond = command.condition
+        if command.until or len(cond) != 1 or not isinstance(cond[0], _Cmd):
+            return None
+        cw = [_unq(t) for k, t in _words(cond[0]) if k == "w"]
+        if cw not in (["true"], [":"], ["/bin/true"], ["[", "1", "]"], ["((", "1", "))"]):
+            return None
+        body = " ; ".join(_stmt_text(s) for s in command.body)
+        if re.search(r"\b(break|exit|return)\b", body) or not body.strip():
+            return None
+        red = _split_redirs(_words(command.redirections))[1] if command.redirections is not None else {}
+        busy = not re.search(r"\b(sleep|read|wait|tail|ping|nc|curl|wget)\b", body)
+        if busy and red.get(1) != "/dev/null" and re.search(r"\b(echo|printf|cat|yes)\b", body):
+            return None  # would flood the terminal
+        return {"argv": ["-bash"], "end": None, "stat": "R" if busy else "S", "first": None}
+    if not isinstance(command, _Cmd):
+        return None
+    raw = {"argv": [], "redir": []}
+    argv, red = _split_redirs(_words(command), raw)
+    src = raw["argv"]
+    while argv and _assignment(argv[0]):
+        argv, src = argv[1:], src[1:]
+    if not argv:
+        return None
+    nohup = False
+    if argv[0] in ("nohup", "/usr/bin/nohup"):
+        nohup, argv, src = True, argv[1:], src[1:]
+    if not argv:
+        return None
+    prog = argv[0].rsplit("/", 1)[-1]
+    out_null = red.get(1) == "/dev/null"
+    res = None
+    if prog == "sleep" and len(argv) == 2:
+        m = re.match(r"^(\d+(?:\.\d+)?)([smhd]?)$", argv[1])
+        if m:
+            mult = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+            res = {"end": time.time() + float(m.group(1)) * mult}
+        elif argv[1] in ("inf", "infinity"):
+            res = {"end": None}
+    elif prog == "tail":
+        follow, retry, files, keep = False, False, [], [src[0]]
+        i = 1
+        while i < len(argv):
+            a = argv[i]
+            i += 1
+            if a.startswith("--follow") or a == "--retry":
+                follow = True
+                retry = retry or a == "--retry" or a == "--follow=name"
+                continue
+            if a.startswith("--"):
+                keep.append(src[i - 1])
+                if a in ("--lines", "--bytes", "--pid", "--sleep-interval", "--max-unchanged-stats") and i < len(argv):
+                    keep.append(src[i])
+                    i += 1
+                continue
+            if a.startswith("-") and len(a) > 1 and re.match(r"^-[a-zA-Z0-9+]+$", a):
+                letters = a[1:]
+                if "f" in letters or "F" in letters:
+                    follow = True
+                    retry = retry or "F" in letters
+                    letters = letters.replace("f", "").replace("F", "")
+                if letters:
+                    keep.append("-" + letters)
+                    if letters[-1] in "ncs" and not re.search(r"\d", letters) and i < len(argv):
+                        keep.append(src[i])
+                        i += 1
+                continue
+            files.append(a)
+            keep.append(src[i - 1])
+        if follow and files:
+            res = {"end": None, "first": " ".join(keep + raw["redir"]), "fail_ok": retry}
+    elif prog == "ping":
+        opts = " ".join(argv[1:])
+        tgt = argv[-1]
+        if not re.search(r"(^|\s)-\w*[cw]", opts) and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", tgt) and len(argv) >= 2:
+            try:
+                import ipaddress
+                ip = ipaddress.ip_address(tgt)
+                gw = (getattr(shell.protocol, "kippoIP", None) or "10.0.3.15").rsplit(".", 1)[0] + ".1"
+                if not ip.is_loopback and tgt != gw and not ip.is_unspecified and not ip.is_multicast:
+                    res = {"end": None, "say": f"PING {tgt} ({tgt}) 56(84) bytes of data.\n"}
+            except ValueError:
+                pass
+    elif prog == "yes" and out_null:
+        res = {"end": None, "stat": "R"}
+    elif prog == "cat" and out_null and len(argv) == 2 and argv[1] in ("/dev/zero", "/dev/urandom", "/dev/random"):
+        res = {"end": None, "stat": "R"}
+    elif prog == "dd" and not any(a.startswith("count=") for a in argv) and \
+            any(a in ("if=/dev/zero", "if=/dev/urandom") for a in argv) and \
+            (("of=/dev/null" in argv) or (out_null and not any(a.startswith("of=") for a in argv))):
+        res = {"end": None, "stat": "R"}
+    elif prog in ("python3", "python3.11") and len(argv) >= 3 and argv[1] == "-c":
+        code = argv[2]
+        if _endless_py(code) and (out_null or not re.search(r"\b(print|write)\b", code)):
+            busy = not re.search(r"\b(sleep|input|accept|recv|select|pause|wait|join)\b", code)
+            res = {"end": None, "stat": "R" if busy else "S"}
+    elif prog == "perl" and len(argv) >= 3 and argv[1] == "-e":
+        code = argv[2]
+        if _endless_pl(code) and (out_null or not re.search(r"\b(print|printf|say|syswrite)\b", code)):
+            busy = not re.search(r"\b(sleep|select|accept|recv|wait)\b", code)
+            res = {"end": None, "stat": "R" if busy else "S"}
+    if res is None:
+        return None
+    res.setdefault("stat", "S")
+    res.setdefault("first", None)
+    res["argv"] = argv
+    res["nohup"] = nohup
+    res["red"] = red
+    return res
+
+
+def _nohup_notice(shell, red) -> str:
+    """coreutils nohup: stdin a terminal -> ignored; stdout a terminal -> appended to nohup.out (created here)."""
+    out_tty = 1 not in red
+    err_tty = 2 not in red
+    if not out_tty and not err_tty:
+        return ""
+    if out_tty:
+        try:
+            fs = shell.protocol.fs
+            path = (shell.cwd.rstrip("/") or "") + "/nohup.out"
+            if not fs.exists(path):
+                u = shell.user
+                fs.mkfile(path, u.get("uid", 0), u.get("gid", 0), 0, 0o100600)
+        except Exception:
+            pass
+        return "nohup: ignoring input and appending output to 'nohup.out'\n"
+    return "nohup: ignoring input\n"
 
 
 def start_bg(shell, command) -> None:
-    """Run `command &`: announce the job, set $!, run it (a lone `sleep N` only waits on the job clock)."""
+    """Run `command &`: announce the job, set $!, then either emulate it (sleep, tail -f, ping, endless loops ...:
+    the prompt comes back at once and the job keeps "running" until killed / its end time) or run it to completion."""
     import copy as _copy
     proto = shell.protocol
     try:
@@ -1202,15 +1463,53 @@ def start_bg(shell, command) -> None:
     jobs = jobs_of(shell)
     n = (max(j["n"] for j in jobs) + 1) if jobs else 1
     text = _stmt_text(command) or "job"
+    try:
+        from cowrie.shell.bashparse import WhileClause as _While
+        if isinstance(command, _While):
+            text = ("until " if command.until else "while ") + "; ".join(_stmt_text(s) for s in command.condition) + \
+                "; do\n    " + ";\n    ".join(_stmt_text(s) for s in command.body) + ";\ndone"
+            if command.redirections is not None:
+                text += " " + " ".join(t for _k, t in _words(command.redirections))
+    except Exception:
+        pass
     job = {"n": n, "pid": pid, "cmd": text, "status": 0, "end": None, "start": time.time()}
     jobs.append(job)
     shell.environ["!"] = str(pid)
     if o.interactive and o is shell:
         shell._write_shell_error(f"[{n}] {pid}\n".encode())
-    m = _SLEEP.match(text)
-    if m:
-        mult = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
-        job["end"] = time.time() + float(m.group(1)) * mult
+    try:
+        em = _classify(shell, command)
+    except Exception:
+        em = None
+    if em is not None:
+        job["argv"] = em["argv"]
+        job["stat"] = em["stat"]
+        job["end"] = em["end"]
+        if em.get("nohup"):
+            msg = _nohup_notice(shell, em["red"])
+            if msg:
+                shell._write_shell_error(msg.encode())
+        if em.get("say") and 1 not in em["red"]:
+            shell._write_shell_error(em["say"].encode())
+        line = em.get("first")
+        if line:
+            # tail -f: print the starting lines now (same words, same redirections), then keep "following"
+            try:
+                stmts = shell._resolve_eof(shell.bashparser.parse(line), line, 1)
+            except Exception:
+                stmts = None
+            if stmts:
+                def fin_first(child):
+                    if child.last_exit_code != 0 and not em.get("fail_ok"):
+                        if 2 not in em["red"]:
+                            shell._write_shell_error(b"tail: no files remaining\n")
+                        job["status"] = 1
+                        job["end"] = time.time()
+                    shell.last_exit_code = 0
+                    shell._advance()
+                shell.run_child(stmts, fds=dict(shell.fds), capture_buf=shell._capture, stdin=b"",
+                                inherits_stdin=False).addCallback(fin_first)
+                return
         shell.last_exit_code = 0
         shell._advance()
         return
@@ -1229,6 +1528,7 @@ def start_bg(shell, command) -> None:
 
     shell.run_child([c2], fds=dict(shell.fds), capture_buf=shell._capture, stdin=b"",
                     inherits_stdin=False).addCallback(fin)
+
 
 
 # ------------------------------------------------------------------ pipelines

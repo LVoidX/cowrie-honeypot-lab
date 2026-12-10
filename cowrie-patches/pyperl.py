@@ -9,6 +9,7 @@ import codeop
 import hashlib
 import posixpath
 import queue
+import random
 import re
 import stat as _stat
 import threading
@@ -87,6 +88,12 @@ class Host:
         except Exception:
             self.boot = time.time() - 86400
         self._env = dict(cmd.environ)
+        try:  # round 10b: the shell's limits (= ulimit / prlimit / /proc/self/limits), in ulimit units
+            from cowrie.commands import r8cmds as _R8
+            _l = _R8.session_limits(cmd)
+            self.limits = {"S": dict(_l["S"]), "H": dict(_l["H"])}
+        except Exception:
+            self.limits = None
         self._pidc = 0
         self._mods = {}
         self.mkerr = (lambda e, p=None: PE.oserr(e, p)) if lang == "py" else (lambda e, p=None: HostOSError(e, p))
@@ -956,6 +963,7 @@ class Runner:
 
         def body():
             res = None
+            c0 = time.thread_time()
             try:
                 res = job()
             except (PE.Abort, PL.Abort):
@@ -971,6 +979,7 @@ class Runner:
                 except BaseException:
                     pass
                 _workers.release()
+                self.hh_cpu = getattr(self, "hh_cpu", 0.0) + max(0.0, time.thread_time() - c0)
                 reactor.callFromThread(self._worker_finished, res, on_done)
 
         self.worker = threading.Thread(target=body, name=f"pyperl-{self.pid}", daemon=True)
@@ -991,11 +1000,46 @@ class Runner:
                 break
             if v is not None:
                 left.append(v)
+        delay = self._charge_cpu() if (res is not None and res[0] != "dead") else 0.0
+
+        def finish():
+            try:
+                on_done(res, left)
+            except Exception:
+                self._log.error("pyperl on_done: {e}", e=traceback.format_exc())
+                self.exit()
+        if delay > 0.002 and not getattr(self, "repl", False):
+            self.callLater(delay, finish)
+        else:
+            finish()
+
+    def _charge_cpu(self) -> float:
+        """Round 10b: the interpreter's CPU time goes on the session's children counters, so `time` / `times`
+        report it (user was 0.000). Python: its startup + pyeval's virtual clock (or the real interpreting time,
+        whichever is larger); perl likewise. Returns how long to hold the exit so `real` >= user + sys."""
         try:
-            on_done(res, left)
+            from cowrie.shell import hh_r10
+            it = getattr(self, "hh_it", None)
+            cpu = float(getattr(self, "hh_cpu", 0.0) or 0.0)
+            done = float(getattr(self, "hh_charged", 0.0) or 0.0)
+            if getattr(self, "cmd_name", "") == "perl" or (it is not None and not hasattr(it, "vclock")):
+                user = 0.0021 + cpu * 0.9
+                sys_ = 0.0012 + random.uniform(0.0, 0.0015)
+            else:
+                v = float(getattr(it, "vclock", 0.0) or 0.0) if it is not None else 0.0
+                user = 0.0165 + max(v, cpu * 0.9)
+                sys_ = 0.0041 + random.uniform(0.0, 0.0035)
+            add = max(0.0, user + sys_ - done)
+            if add <= 0:
+                return 0.0
+            self.hh_charged = done + add
+            a = hh_r10.acct(self.protocol)
+            a["kvu"] += add * (user / (user + sys_))
+            a["kvs"] += add * (sys_ / (user + sys_))
+            start = float(getattr(self, "start_time", time.time()) or time.time())
+            return max(0.0, min(start + (user + sys_) * 1.03 + 0.0008 - time.time(), 30.0))
         except Exception:
-            self._log.error("pyperl on_done: {e}", e=traceback.format_exc())
-            self.exit()
+            return 0.0
 
     def requeue(self, left):
         for ln in left:
@@ -1106,6 +1150,7 @@ class Command_py(Runner, Command_python3):
             h.piped = []  # the program itself was stdin: input() sees EOF
         argv = self._argv(filename)
         it = PE.Interp(h, filename, argv, src)
+        self.hh_it = it
 
         def job():
             try:

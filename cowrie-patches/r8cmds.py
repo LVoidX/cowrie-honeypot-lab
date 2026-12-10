@@ -307,13 +307,15 @@ class Command_jobs(SB.Base):
             st = HH.job_state(j, now)
             if "r" in opts and st != "Running":
                 continue
-            if "s" in opts:
+            if "s" in opts and not st.startswith("Stopped"):
                 continue
             if "p" in opts:
                 self.write(f"{j['pid']}\n")
             else:
                 self.write(HH.job_line(j, marks.get(j["n"], " "), st, "l" in opts))
-            if st != "Running":
+            if st.startswith("Stopped"):
+                j["stop_told"] = True
+            elif st != "Running":
                 done.append(j)
         for j in done:
             if j in jobs:
@@ -346,9 +348,7 @@ class Command_wait(SB.Base):
                 return
         if not args:
             targets = list(jobs)
-        now = time.time()
-        rem = max([j["end"] - now for j in targets if j["end"] is not None] + [0])
-        rem = min(rem, 300)
+        self.hh_targets = targets
 
         def fin():
             self.exit_code = targets[-1]["status"] if (args and targets) else 0
@@ -356,10 +356,22 @@ class Command_wait(SB.Base):
                 if j in jobs:
                     jobs.remove(j)
             self.exit()
-        if rem > 0:
-            self.callLater(rem, fin)
-        else:
-            fin()
+
+        def poll():
+            now = time.time()
+            # round 10b: an emulated job without an end time runs until it is killed (wait blocks until ^C)
+            left = [0.5 if j["end"] is None else j["end"] - now for j in targets
+                    if j["end"] is None or j["end"] > now]
+            if not left:
+                fin()
+                return
+            nxt = min(left)
+            self.callLater(max(0.05, min(nxt, 0.5)), poll)
+        poll()
+
+    def handle_CTRL_C(self) -> None:
+        self.write("^C\n")
+        self.exit(130)
 
 
 class Command_fg(SB.Command_fg):
@@ -375,15 +387,25 @@ class Command_fg(SB.Command_fg):
             return
         self.write(j["cmd"] + "\n")
         jobs.remove(j)
-        rem = 0 if j["end"] is None else max(0.0, min(j["end"] - time.time(), 300))
+        j.pop("stopped", None)
+        self.hh_job = j
 
-        def fin():
-            self.exit_code = j["status"]
-            self.exit()
-        if rem > 0:
-            self.callLater(rem, fin)
-        else:
-            fin()
+        def poll():
+            if j["end"] is not None and j["end"] <= time.time():
+                self.exit_code = j["status"]
+                self.exit()
+                return
+            rem = 0.5 if j["end"] is None else j["end"] - time.time()
+            self.callLater(max(0.05, min(rem, 0.5)), poll)
+        poll()
+
+    def handle_CTRL_C(self) -> None:
+        j = getattr(self, "hh_job", None)
+        if j is None:
+            return super().handle_CTRL_C()
+        HH.kill_job(j, 2)
+        self.write("^C\n")
+        self.exit(130)
 
 
 class Command_bg(SB.Command_bg):
@@ -493,24 +515,34 @@ ULIM = [  # flag, label, unit, key
 INF = -1
 
 
+def session_limits(cmd):
+    """The resource limits of the shell `cmd` runs in, in ulimit's units ({"S": soft, "H": hard}, -1 = unlimited),
+    created with this box's login defaults on first use. Shared by ulimit, prlimit and /proc/<pid>/limits."""
+    try:
+        sh = SB.Base.owner.fget(cmd)
+    except Exception:
+        sh = getattr(cmd, "shell", None)
+    st = SB._state(sh)
+    lim = st.get("ulimit")
+    if lim is None:
+        try:
+            kb = int(re.search(r"MemTotal:\s+(\d+)", cmd.fs.file_contents("/proc/meminfo").decode()).group(1))
+        except Exception:
+            kb = 4054744
+        th = max(kb // 4 // 32 // 2, 100)  # kernel fork_init: max_threads / 2
+        soft = {"rttime": INF, "core": 0, "data": INF, "nice": 0, "fsize": INF, "sigpending": th,
+                "memlock": 8192, "rss": INF, "nofile": 1024, "pipe": 8, "msgqueue": 819200, "rtprio": 0,
+                "stack": 8192, "cpu": INF, "nproc": th, "as": INF, "locks": INF}
+        hard = dict(soft, core=INF, nofile=524288, stack=INF)
+        lim = st["ulimit"] = {"S": soft, "H": hard}
+    return lim
+
+
 class Command_ulimit(SB.Base):
     USAGE = "ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]"
 
     def limits(self):
-        st = SB._state(self.owner)
-        lim = st.get("ulimit")
-        if lim is None:
-            try:
-                kb = int(re.search(r"MemTotal:\s+(\d+)", self.fs.file_contents("/proc/meminfo").decode()).group(1))
-            except Exception:
-                kb = 988000
-            th = max(kb // 4 // 32 // 2, 100)
-            soft = {"rttime": INF, "core": 0, "data": INF, "nice": 0, "fsize": INF, "sigpending": th,
-                    "memlock": 8192, "rss": INF, "nofile": 1024, "pipe": 8, "msgqueue": 819200, "rtprio": 0,
-                    "stack": 8192, "cpu": INF, "nproc": th, "as": INF, "locks": INF}
-            hard = dict(soft, core=INF, nofile=524288, stack=INF)
-            lim = st["ulimit"] = {"S": soft, "H": hard}
-        return lim
+        return session_limits(self)
 
     def call(self) -> None:
         args = list(self.args)
@@ -1807,6 +1839,304 @@ _CURL_LONG_FLAG = {
     "list-only", "append", "ftp-pasv", "proxytunnel", "suppress-connect-headers", "xattr", "remote-header-name"}
 
 
+# ================================================================== OCI instance metadata (round 10b)
+# curl/wget to 169.254.169.254 never leave the box: the answers are built here from the persona (fake fs
+# /var/lib/cloud/data/instance-id, hostname, mark's authorized_keys). Shapes follow the real OCI IMDS: /opc/v2/*
+# needs `Authorization: Bearer Oracle` (else nginx-style 403), v1 is disabled on this tenancy (404), leaves are
+# application/octet-stream without a newline, dicts/lists are JSON (indent 2, sorted keys, no newline).
+import base64 as _b64  # noqa: E402
+import datetime as _dt  # noqa: E402
+import hashlib as _hl  # noqa: E402
+import json as _json  # noqa: E402
+import uuid as _uuid  # noqa: E402
+from email.utils import formatdate as _httpdate  # noqa: E402
+
+IMDS_IP = "169.254.169.254"
+_IMDS_CERTS: dict = {}
+_IMDS_CACHE: dict = {}
+
+
+def _imds_url(url: str):
+    """(scheme, port, path, query) when `url` points at the metadata address, else None."""
+    m = re.match(r"^(?:([A-Za-z][A-Za-z0-9+.-]*)://)?(?:[^@/]*@)?(\[[^\]]*\]|[^/:?#]*)(?::(\d*))?([^?#]*)(\?[^#]*)?", url)
+    if not m:
+        return None
+    host = m.group(2).strip("[]").lower().rstrip(".")
+    if host != IMDS_IP:
+        return None
+    scheme = (m.group(1) or "http").lower()
+    port = int(m.group(3)) if m.group(3) else (443 if scheme == "https" else 80)
+    return scheme, port, m.group(4) or "/", m.group(5) or ""
+
+
+def _imds_b32(tag: str, host: str, n: int) -> str:
+    return _b64.b32encode(_hl.sha256((tag + host).encode()).digest() * 2).decode().lower()[:n]
+
+
+def _imds_fsread(cmd, path: str) -> str:
+    try:
+        d = cmd.fs.file_contents(path)
+        return (d.decode("utf-8", "replace") if isinstance(d, bytes) else str(d or "")).strip()
+    except Exception:
+        return ""
+
+
+def _imds_data(cmd) -> dict:
+    host = str(getattr(cmd.protocol, "hostname", "") or "bkp-node-04")
+    iid = _imds_fsread(cmd, "/var/lib/cloud/data/instance-id")
+    if not iid.startswith("ocid1.instance."):
+        iid = "ocid1.instance.oc1.eu-amsterdam-1.an" + _imds_b32("ocid", host, 58)
+    tenancy = "ocid1.tenancy.oc1..aaaaaaaa" + _imds_b32("tenancy", host, 52)
+    image = "ocid1.image.oc1.eu-amsterdam-1.aaaaaaaa" + _imds_b32("image", host, 52)
+    vnic = "ocid1.vnic.oc1.eu-amsterdam-1.ab" + _imds_b32("vnic", host, 58)
+    key = ""
+    for ln in _imds_fsread(cmd, "/home/mark/.ssh/authorized_keys").splitlines():
+        if ln.strip() and not ln.lstrip().startswith("#"):
+            key = ln.strip()
+            break
+    ip = str(getattr(cmd.protocol, "kippoIP", "") or "10.0.3.158")
+    ck = (host, iid, key, ip)
+    if _IMDS_CACHE.get("k") == ck:
+        return _IMDS_CACHE["v"]
+    created = _dt.datetime(2025, 3, 17, 9, 38, 52, 417000, tzinfo=_dt.timezone.utc)
+    ad = "".join(c for c in _imds_b32("ad", host, 12) if c.isalpha())[:4].capitalize() or "Qhzs"
+    mac = "02:00:17:" + ":".join(_hl.md5(("mac" + host).encode()).hexdigest()[i:i + 2] for i in (0, 2, 4))
+    ip = str(getattr(cmd.protocol, "kippoIP", "") or "10.0.3.158")
+    if not ip.startswith("10.0.3."):
+        ip = "10.0.3.158"
+    inst = {
+        "agentConfig": {"allPluginsDisabled": False, "managementDisabled": False, "monitoringDisabled": False},
+        "availabilityDomain": f"{ad}:eu-amsterdam-1-AD-1",
+        "canonicalRegionName": "eu-amsterdam-1",
+        "compartmentId": tenancy,
+        "definedTags": {"Oracle-Tags": {"CreatedBy": "default/infra-ops",
+                                        "CreatedOn": created.strftime("%Y-%m-%dT%H:%M:%S.") + "%03dZ" % (created.microsecond // 1000)}},
+        "displayName": host,
+        "faultDomain": "FAULT-DOMAIN-2",
+        "hostname": host,
+        "id": iid,
+        "image": image,
+        "metadata": {"ssh_authorized_keys": key} if key else {},
+        "ociAdName": "eu-amsterdam-1-ad-1",
+        "region": "eu-amsterdam-1",
+        "regionInfo": {"realmDomainComponent": "oraclecloud.com", "realmKey": "oc1",
+                       "regionIdentifier": "eu-amsterdam-1", "regionKey": "AMS"},
+        "shape": "VM.Standard3.Flex",
+        "shapeConfig": {"maxVnicAttachments": 2, "memoryInGBs": 4.0, "networkingBandwidthInGbps": 1.0, "ocpus": 1.0},
+        "state": "Running",
+        "tenantId": tenancy,
+        "timeCreated": int(created.timestamp() * 1000),
+    }
+    # cloud-init.log on this box logged the instance document as 2312 bytes: a small user_data (the base64
+    # cloud-config the instance was launched with) makes the document that size.
+    want = 2312
+    done = False
+    for pad in range(0, 900):
+        ud = _IMDS_UD + ("final_message: \"bkp-node provisioned\"" + " " * pad + "\n" if pad else "")
+        for who in ("default/opsadmin", "default/infra-ops", "default/netops-bot", "default/infra-admin"):
+            trial = dict(inst, metadata=dict(inst["metadata"], user_data=_b64.b64encode(ud.encode()).decode()),
+                         definedTags={"Oracle-Tags": dict(inst["definedTags"]["Oracle-Tags"], CreatedBy=who)})
+            if len(_imds_dump(trial)) == want:
+                inst, done = trial, True
+                break
+        if done or len(_imds_dump(trial)) > want:
+            break
+    vnics = [{"macAddr": mac.upper(), "privateIp": ip, "subnetCidrBlock": "10.0.3.0/24",
+              "virtualRouterIp": "10.0.3.1", "vlanTag": 3117, "vnicId": vnic}]
+    res = {"instance": inst, "vnics": vnics, "host": host, "iid": iid, "tenancy": tenancy}
+    _IMDS_CACHE.update(k=ck, v=res)
+    return res
+
+
+_IMDS_UD = """#cloud-config
+package_update: true
+package_upgrade: true
+timezone: Etc/UTC
+packages:
+  - rsync
+  - borgbackup
+  - nfs-common
+  - unattended-upgrades
+users:
+  - default
+  - name: mark
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+write_files:
+  - path: /etc/sysctl.d/90-backup.conf
+    content: |
+      vm.swappiness = 10
+      fs.inotify.max_user_watches = 524288
+runcmd:
+  - [ systemctl, enable, --now, unattended-upgrades ]
+  - [ mkdir, -p, /srv/backup ]
+  - [ chown, "mark:mark", /srv/backup ]
+"""
+
+
+def _imds_dump(v) -> str:
+    return _json.dumps(v, indent=2, sort_keys=True, separators=(",", ": "))
+
+
+def _imds_certs(d: dict) -> dict:
+    """identity/: a leaf cert (CN = instance OCID, valid 2 h) under a fake 'PKISVC' intermediate. Generated once
+    per process (the 4096-bit key takes a moment), the leaf is renewed when it gets stale."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+    now = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0)
+    c = _IMDS_CERTS
+
+    def _cn(oid, val):  # OCI's identity certs carry the full OCIDs (longer than X.520's 64-char upper bound)
+        import warnings
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                return x509.NameAttribute(oid, val, _validate=False)
+        except TypeError:
+            return x509.NameAttribute(oid, val[:64])
+    if "ikey" not in c:
+        c["rootkey"] = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        c["ikey"] = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+        ib = now - _dt.timedelta(days=97, hours=5, minutes=13)
+        root = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,
+                                             f"OCI Instance Identity Root - eu-amsterdam-1 - {int(ib.timestamp()) - 86400 * 400}")])
+        c["iname"] = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "PKISVC Identity Intermediate eu-amsterdam-1")])
+        icert = (x509.CertificateBuilder().subject_name(c["iname"]).issuer_name(root).public_key(c["ikey"].public_key())
+                 .serial_number(x509.random_serial_number()).not_valid_before(ib)
+                 .not_valid_after(ib + _dt.timedelta(days=365))
+                 .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+                 .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+                 .sign(c["rootkey"], hashes.SHA256()))
+        c["ipem"] = icert.public_bytes(serialization.Encoding.PEM).decode()
+    if c.get("leaf_until", now) <= now + _dt.timedelta(minutes=50) or c.get("iid") != d["iid"]:
+        lkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        nb = now - _dt.timedelta(minutes=random.randint(3, 40), seconds=random.randint(0, 59))
+        subj = x509.Name([_cn(NameOID.COMMON_NAME, d["iid"]),
+                          _cn(NameOID.ORGANIZATIONAL_UNIT_NAME, "opc-certtype:instance"),
+                          _cn(NameOID.ORGANIZATIONAL_UNIT_NAME, "opc-compartment:" + d["tenancy"]),
+                          _cn(NameOID.ORGANIZATIONAL_UNIT_NAME, "opc-instance:" + d["iid"]),
+                          _cn(NameOID.ORGANIZATIONAL_UNIT_NAME, "opc-tenant:" + d["tenancy"])])
+        leaf = (x509.CertificateBuilder().subject_name(subj).issuer_name(c["iname"]).public_key(lkey.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(nb)
+                .not_valid_after(nb + _dt.timedelta(hours=2))
+                .add_extension(x509.KeyUsage(True, False, True, False, False, False, False, False, False), critical=True)
+                .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+                .sign(c["ikey"], hashes.SHA256()))
+        c["leaf"] = leaf.public_bytes(serialization.Encoding.PEM).decode()
+        c["key"] = lkey.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                                      serialization.NoEncryption()).decode()
+        c["leaf_until"] = nb + _dt.timedelta(hours=2)
+        c["iid"] = d["iid"]
+        c["mod"] = nb.timestamp()
+    return {"cert.pem": c["leaf"], "intermediate.pem": c["ipem"], "key.pem": c["key"]}
+
+
+_IMDS_HTML = "<html>\n<head><title>{0}</title></head>\n<body bgcolor=\"white\">\n<center><h1>{0}</h1></center>\n</body>\n</html>\n"
+
+
+def imds_response(cmd, path: str, headers: dict, need_certs: bool = True):
+    """(code, reason, [(header, value)], body bytes) for one request to the emulated metadata service."""
+    now = time.time()
+    hdr = [("Server", "server"), ("Date", _httpdate(now, usegmt=True))]
+    rid = str(_uuid.uuid4())
+
+    def html(code, reason):
+        body = _IMDS_HTML.format(f"{code} {reason}").encode()
+        return code, reason, hdr + [("Content-Type", "text/html"), ("Content-Length", str(len(body))),
+                                    ("Connection", "keep-alive"), ("X-Request-Id", rid)], body
+    p = re.sub(r"/{2,}", "/", path or "/")
+    if not p.startswith("/opc/v2/") and p != "/opc/v2":
+        return html(404, "Not Found")  # /, /opc/, and all of /opc/v1/ (v1 endpoints are disabled here)
+    auth = next((v for k, v in headers.items() if k.lower() == "authorization"), None)
+    if auth is None or auth.strip() != "Bearer Oracle":
+        return html(403, "Forbidden")
+    if p == "/opc/v2":
+        return html(404, "Not Found")
+    if p == "/opc/v2/":
+        body = b'<a href="/opc/v2">Moved Permanently</a>.\n\n'
+        return 301, "Moved Permanently", hdr + [("Content-Type", "text/html; charset=utf-8"),
+                                                ("Content-Length", str(len(body))), ("Connection", "keep-alive"),
+                                                ("Location", "/opc/v2"), ("X-Request-Id", rid)], body
+    d = _imds_data(cmd)
+    parts = [x for x in p[len("/opc/v2/"):].split("/")]
+    top, rest = parts[0], [x for x in parts[1:] if x != ""]
+    chunked = False
+    if top == "instance":
+        node = d["instance"]
+    elif top == "vnics":
+        node = d["vnics"]
+    elif top == "identity" and need_certs:
+        node = _imds_certs(d)
+        chunked = not rest
+    else:
+        return html(404, "Not Found")
+    for k in rest:
+        if isinstance(node, dict) and k in node:
+            node = node[k]
+        elif isinstance(node, list) and k.isdigit() and int(k) < len(node):
+            node = node[int(k)]
+        else:
+            return html(404, "Not Found")
+    if isinstance(node, (dict, list)):
+        body, ctype = _imds_dump(node).encode(), "application/json"
+    else:
+        body = (("true" if node else "false") if isinstance(node, bool) else str(node)).encode()
+        ctype = "application/octet-stream"
+    mod = _IMDS_CERTS.get("mod") if top == "identity" else None
+    if mod is None:
+        mod = now - (now % 3600) + 1467 if now % 3600 > 1467 else now - (now % 3600) - 2133
+    etag = "%x-%d" % (int(_hl.md5(body).hexdigest()[:8], 16), len(body))
+    h = hdr + [("Content-Type", ctype)]
+    h += [("Transfer-Encoding", "chunked")] if chunked else [("Content-Length", str(len(body)))]
+    h += [("Connection", "keep-alive"), ("Etag", etag), ("Last-Modified", _httpdate(mod, usegmt=True)),
+          ("X-Request-Id", rid)]
+    return 200, "OK", h, body
+
+
+def _imds_ids(cmd):
+    try:
+        uid = int(cmd.uid)
+    except Exception:
+        uid = int(getattr(getattr(cmd.protocol.user, "avatar", None), "uid", 1000) or 0)
+    try:
+        gid = int(getattr(getattr(cmd.protocol.user, "avatar", None), "gid", uid))
+    except Exception:
+        gid = uid
+    return uid, gid
+
+
+def _imds_save(cmd, path: str, data: bytes):
+    """Write a downloaded file into the fake fs; returns None or an errno text."""
+    from cowrie.commands import textfix as _TF
+    full = cmd.fs.resolve_path(path, cmd.cwd)
+    uid, gid = _imds_ids(cmd)
+    parent = posixpath.dirname(full) or "/"
+    if not cmd.fs.exists(parent):
+        return "No such file or directory"
+    if cmd.fs.isdir(full):
+        return "Is a directory"
+    if uid != 0:
+        try:
+            ok = cmd.fs.perm(full, "w") if cmd.fs.exists(full) else cmd.fs.perm(full, "c")
+        except Exception:
+            ok = True
+        if not ok:
+            return "Permission denied"
+    return None if _TF._write_file(cmd.fs, full, data, uid, gid) else "Permission denied"
+
+
+def _imds_need_thread(path: str) -> bool:
+    return bool(re.match(r"^/opc/v2/+identity", path or "")) and "leaf" not in _IMDS_CERTS
+
+
+def _human_k(n: int) -> str:
+    if n < 1024:
+        return str(n)
+    return f"{n / 1024:.2f}K" if n < 10240 else (f"{n / 1024:.1f}K" if n < 102400 else f"{n // 1024}K")
+
 class Command_curl(_curlmod.Command_curl):
     """curl 7.88.1 front end over the stock downloader: -V/--version, short --help, unknown-option errors,
     -s hides errors unless -S, -f/--fail (22), -w/--write-out, and every common option accepted."""
@@ -1818,6 +2148,7 @@ class Command_curl(_curlmod.Command_curl):
         self.hh_w = None
         self.hh_code = 0
         self.hh_t0 = time.time()
+        self.hh_hdrs, self.hh_flags, self.hh_o = [], set(), None
 
         def unknown(opt):
             self.hh_silent = False
@@ -1840,8 +2171,11 @@ class Command_curl(_curlmod.Command_curl):
                         return None
                     v = args[i]
                     i += 1
+                    if name == "header":
+                        self.hh_hdrs.append(v)
                     if name == "output":
                         keep += ["-o", v]
+                        self.hh_o = v
                     elif name == "url":
                         urls.append(v)
                     elif name == "write-out":
@@ -1861,6 +2195,9 @@ class Command_curl(_curlmod.Command_curl):
                 m = {"location": "-L", "silent": "-s", "head": "-I", "remote-name": "-O"}.get(name)
                 if m:
                     keep.append(m)
+                m = {"include": "i", "verbose": "v", "no-progress-meter": "N"}.get(name)
+                self.hh_flags.add((m or (keep[-1][1:] if keep and keep[-1] in ("-L", "-I", "-O") and
+                                         name in ("location", "head", "remote-name") else "")))
                 if name == "silent":
                     self.hh_silent = True
                 elif name == "show-error":
@@ -1883,8 +2220,11 @@ class Command_curl(_curlmod.Command_curl):
                                 return None
                             v = args[i]
                             i += 1
+                        if ch == "H":
+                            self.hh_hdrs.append(v)
                         if ch == "o":
                             keep += ["-o", v]
+                            self.hh_o = v
                         elif ch == "w":
                             self.hh_w = v
                         break
@@ -1897,6 +2237,8 @@ class Command_curl(_curlmod.Command_curl):
                         return None
                     if ch in "LsIO":
                         keep.append("-" + ch)
+                    if ch in "LIOiv":
+                        self.hh_flags.add(ch)
                     if ch == "s":
                         self.hh_silent = True
                     elif ch == "S":
@@ -1909,8 +2251,98 @@ class Command_curl(_curlmod.Command_curl):
             self.errorWrite("curl: no URL specified!\ncurl: try 'curl --help' or 'curl --manual' for more information\n")
             HoneyPotCommand.exit(self, 2)
             return None
+        imds = _imds_url(urls[0])
+        if imds is not None:  # round 10b: never leaves the box (and never reaches the real metadata service)
+            return self._imds(urls[0], imds)
         self.args = tuple(keep + [urls[0]])
         return super().start()
+
+    # ---- emulated OCI metadata service
+    def _imds(self, url, info):
+        scheme, port, path, query = info
+        self.url = url.encode()
+        self.currentlength = 0
+        if scheme != "http" or port != 80:
+            ms = random.randint(0, 2)
+            self.errorWrite(f"curl: (7) Failed to connect to {IMDS_IP} port {port} after {ms} ms: Couldn't connect to server\n")
+            self.exit(7)
+            return None
+        hdrs = {}
+        for h in self.hh_hdrs:
+            k, _, v = h.partition(":")
+            if k.strip() and v.strip():
+                hdrs[k.strip()] = v.strip()
+        if _imds_need_thread(path):
+            from twisted.internet import threads as _thr
+            d = _thr.deferToThread(_imds_certs, _imds_data(self))
+            d.addBoth(lambda _r: self._imds_go(url, path + query, path, hdrs, 0))
+            return None
+        self._imds_go(url, path + query, path, hdrs, 0)
+        return None
+
+    def _imds_go(self, url, target, path, hdrs, hops):
+        if self.exited:
+            return
+        try:
+            code, reason, rh, body = imds_response(self, path, hdrs)
+        except Exception:
+            code, reason, rh, body = 500, "Internal Server Error", [("Content-Length", "0")], b""
+        fl = self.hh_flags
+        head = "I" in fl
+        quiet = getattr(self, "hh_silent", False)
+        if "v" in fl:
+            ua = next((v for k, v in hdrs.items() if k.lower() == "user-agent"), "curl/7.88.1")
+            out = [f"*   Trying {IMDS_IP}:80...", f"* Connected to {IMDS_IP} ({IMDS_IP}) port 80 (#0)",
+                   f"> {'HEAD' if head else 'GET'} {target} HTTP/1.1", f"> Host: {IMDS_IP}", f"> User-Agent: {ua}",
+                   "> Accept: */*"] + [f"> {k}: {v}" for k, v in hdrs.items() if k.lower() not in ("user-agent", "host")]
+            out += ["> ", f"< HTTP/1.1 {code} {reason}"] + [f"< {k}: {v}" for k, v in rh] + ["< "]
+            self.errorWrite("\n".join(out) + "\n")
+        loc = dict(rh).get("Location")
+        if loc and "L" in fl and hops < 50:
+            if "i" in fl or head:
+                self.write(f"HTTP/1.1 {code} {reason}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in rh) + "\r\n")
+            if "v" in fl:
+                self.errorWrite(f"* Connection #0 to host {IMDS_IP} left intact\n* Issue another request to this URL: "
+                                f"'http://{IMDS_IP}{loc}'\n* Found bundle for host: 0x55d1c3a8e2b0 [serially accepted]\n"
+                                f"* Re-using existing connection #0 with host {IMDS_IP}\n")
+            return self._imds_go(url, loc, loc, hdrs, hops + 1)
+        self.hh_code = code
+        if getattr(self, "hh_fail", False) and code >= 400:
+            self.errorWrite(f"curl: (22) The requested URL returned error: {code}\n")
+            self.exit(22)
+            return
+        data = b""
+        if "i" in fl or head:
+            data += (f"HTTP/1.1 {code} {reason}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in rh) + "\r\n").encode()
+        if not head:
+            data += body
+        self.currentlength = len(body) if not head else 0
+        dest = self.hh_o
+        if dest is None and "O" in fl:
+            dest = path.rstrip("?").split("/")[-1]
+            if not dest:
+                self.errorWrite("curl: Remote file name has no length!\ncurl: (23) Failure writing output to destination\n")
+                self.exit(23)
+                return
+        meter = not quiet and "N" not in fl and (dest not in (None, "-") or not _stdout_tty(self))
+        if meter:
+            n = self.currentlength
+            sp = lambda: (lambda v: f"{v // 1024}k" if v >= 10240 else str(v))(random.randint(n * 120, n * 260) if n else 0)  # noqa: E731
+            self.errorWrite("  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\n"
+                            "                                 Dload  Upload   Total   Spent    Left  Speed\n"
+                            f"100 {n:>5}  100 {n:>5}    0     0  {sp():>5}      0 --:--:-- --:--:-- --:--:-- {sp():>5}\n")
+        if dest not in (None, "-"):
+            err = _imds_save(self, dest, data)
+            if err:
+                self.errorWrite(f"Warning: Failed to open the file {dest}: {err}\n"
+                                "curl: (23) Failure writing output to destination\n")
+                self.exit(23)
+                return
+        else:
+            self.writeBytes(data)
+        if "v" in fl:
+            self.errorWrite(f"* Connection #0 to host {IMDS_IP} left intact\n")
+        self.exit(0)
 
     def errorWrite(self, data: str) -> None:
         m = re.match(r"curl: \((\d+)\) ", data)
@@ -2106,6 +2538,8 @@ class Command_wget(_wgetmod.Command_wget):
         if not urls and "-h" not in keep and "--help" not in keep:
             bad("missing URL", 1)
             return None
+        if urls and "-h" not in keep and "--help" not in keep and _imds_url(urls[0]) is not None:
+            return self._imds(keep, urls)  # round 10b: emulated metadata service, nothing leaves the box
         self.args = tuple(keep + urls[:1])
         self.hh_quiet = "-q" in keep
         return super().start()
@@ -2133,6 +2567,98 @@ class Command_wget(_wgetmod.Command_wget):
         if getattr(self, "hh_rc", None) and code in (None, 1) and (code is not None or self.exit_code in (0, 1)):
             code = self.hh_rc
         super().exit(code)
+
+    # ---- emulated OCI metadata service (round 10b)
+    def _imds(self, keep, urls):
+        url = urls[0]
+        scheme, port, path, query = _imds_url(url)
+        o = dict(quiet="-q" in keep, out=None, pfx=None, hdrs={})
+        i = 0
+        while i < len(keep):
+            a = keep[i]
+            if a in ("-O", "-P") and i + 1 < len(keep):
+                o["out" if a == "-O" else "pfx"] = keep[i + 1]
+                i += 2
+                continue
+            if a.startswith("--header="):
+                k, _, v = a[9:].partition(":")
+                if k.strip() and v.strip():
+                    o["hdrs"][k.strip()] = v.strip()
+            i += 1
+        full = url if "://" in url else "http://" + url
+        if "://" in full and full.split("://", 1)[1].find("/") < 0:
+            full += "/"
+        self.hh_quiet = o["quiet"]
+        say = (lambda s: None) if o["quiet"] else (lambda s: HoneyPotCommand.errorWrite(self, s))
+        stamp = lambda: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())  # noqa: E731
+        say(f"--{stamp()}--  {full}\n")
+        if scheme != "http" or port != 80:
+            say(f"Connecting to {IMDS_IP}:{port}... failed: Connection refused.\n")
+            HoneyPotCommand.exit(self, 4)
+            return None
+        say(f"Connecting to {IMDS_IP}:80... connected.\n")
+
+        def go(_r=None):
+            if self.exited:
+                return
+            self._imds_get(o, say, stamp, path, path, 0)
+        if _imds_need_thread(path):
+            from twisted.internet import threads as _thr
+            _thr.deferToThread(_imds_certs, _imds_data(self)).addBoth(go)
+        else:
+            go()
+        return None
+
+    def _imds_get(self, o, say, stamp, path, shown, hops):
+        try:
+            code, reason, rh, body = imds_response(self, path, o["hdrs"])
+        except Exception:
+            code, reason, rh, body = 500, "Internal Server Error", [], b""
+        say(f"HTTP request sent, awaiting response... {code} {reason}\n")
+        h = dict(rh)
+        if code == 301 and h.get("Location") and hops < 20:
+            loc = h["Location"]
+            say(f"Location: {loc} [following]\n--{stamp()}--  http://{IMDS_IP}{loc}\n"
+                f"Reusing existing connection to {IMDS_IP}:80.\n")
+            return self._imds_get(o, say, stamp, loc, loc, hops + 1)
+        if code >= 400:
+            say(f"{stamp()} ERROR {code}: {reason}.\n\n")
+            HoneyPotCommand.exit(self, 8)
+            return
+        n = len(body)
+        ctype = h.get("Content-Type", "")
+        if "Content-Length" in h:
+            hk = (f"{n / 1024:.1f}K" if n < 10240 else f"{n // 1024}K") if n >= 1024 else ""
+            say(f"Length: {n}" + (f" ({hk})" if hk else "") + f" [{ctype}]\n")
+        else:
+            say(f"Length: unspecified [{ctype}]\n")
+        dest = o["out"]
+        if dest is None:
+            name = path.split("/")[-1] or "index.html"
+            dest = name if not o["pfx"] else posixpath.join(o["pfx"], name)
+            base, k = dest, 0
+            while self.fs.exists(self.fs.resolve_path(dest, self.cwd)):
+                k += 1
+                dest = f"{base}.{k}"
+        shown_name = "STDOUT" if dest == "-" else dest
+        say(f"Saving to: \u2018{shown_name}\u2019\n\n")
+        if dest == "-":
+            self.writeBytes(body)
+        else:
+            err = _imds_save(self, dest, body)
+            if err:
+                HoneyPotCommand.errorWrite(self, f"{dest}: {err}\n")
+                HoneyPotCommand.exit(self, 3)
+                return
+        bar = (posixpath.basename(dest) if dest != "-" else "-")
+        bar = (bar[:15] + "...") if len(bar) > 18 else bar
+        say(f"{bar:<19} 100%[===================>] {_human_k(n):>7}  --.-KB/s    in 0s      \n\n")
+        rate = f"{random.uniform(80, 400):.0f} MB/s" if n >= 1024 else f"{random.uniform(1.5, 9.9):.2f} MB/s"
+        if dest == "-":
+            say(f"{stamp()} ({rate}) - written to stdout [{n}" + (f"/{n}]\n\n" if "Content-Length" in h else "]\n\n"))
+        else:
+            say(f"{stamp()} ({rate}) - \u2018{dest}\u2019 saved [{n}" + (f"/{n}]\n\n" if "Content-Length" in h else "]\n\n"))
+        HoneyPotCommand.exit(self, 0)
 
 
 # ---------------------------------------------------------------- find (GNU findutils 4.9.0)

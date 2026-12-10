@@ -3177,7 +3177,7 @@ def extra_module(it, name, A):
     if name == "multiprocessing":
         A["cpu_count"] = B("cpu_count", lambda: 2)
     if name == "resource":
-        A["getrlimit"] = B("getrlimit", lambda r: (1024, 1048576) if r == 7 else (-1, -1))
+        A["getrlimit"] = B("getrlimit", lambda r: (1024, 524288) if r == 7 else (-1, -1))
         A["RLIMIT_NOFILE"] = 7
         A["getpagesize"] = B("getpagesize", lambda: 4096)
     if name == "locale":
@@ -5012,7 +5012,23 @@ def _r10_multiprocessing(it, M):
 
 
 # ---------------------------------------------------------------- resource
+_R10_LIMKEYS = {0: ("cpu", 1), 1: ("fsize", 1024), 2: ("data", 1024), 3: ("stack", 1024), 4: ("core", 1024),
+                5: ("rss", 1024), 6: ("nproc", 1), 7: ("nofile", 1), 8: ("memlock", 1024), 9: ("as", 1024),
+                10: ("locks", 1), 11: ("sigpending", 1), 12: ("msgqueue", 1), 13: ("nice", 1), 14: ("rtprio", 1),
+                15: ("rttime", 1)}
+
+
 def _r10_limits(it):
+    lim = getattr(it.host, "limits", None)  # round 10b: the shell's own ulimit state (pyperl Host snapshot)
+    if lim:
+        try:
+            soft, hard = {}, {}
+            for r, (k, mul) in _R10_LIMKEYS.items():
+                soft[r] = lim["S"][k] * mul if lim["S"][k] >= 0 else -1
+                hard[r] = lim["H"][k] * mul if lim["H"][k] >= 0 else -1
+            return soft, hard
+        except Exception:
+            pass
     th = max(_phys_pages(it) // 32 // 2, 100)
     INF = -1
     soft = {0: INF, 1: INF, 2: INF, 3: 8388608, 4: 0, 5: INF, 6: th, 7: 1024, 8: 8388608, 9: INF, 10: INF, 11: th,

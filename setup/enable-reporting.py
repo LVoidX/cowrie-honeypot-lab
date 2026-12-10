@@ -9,7 +9,7 @@ The *filtered plugins (plugins/ here -> src/cowrie/output/) drop events from exc
 import configparser, os, shutil, subprocess, sys, time
 
 CFG = "/home/cowrie/cowrie/etc/cowrie.cfg"
-DEFAULT_EXCLUDE = "198.51.100.7/32, 203.0.113.20/32, 198.18.0.0/20, 198.51.100.8/32"  # the owner's home (dynamic! update if it changes), hub VM
+DEFAULT_EXCLUDE = "198.51.100.7/32, 203.0.113.20/32, 198.18.0.0/20, 198.51.100.8/32, 198.51.100.9/32"  # the owner's home (dynamic! update if it changes), hub VM
 
 kv = {}
 for line in sys.stdin:

@@ -93,7 +93,7 @@ if [ "$1" = "json" ]; then  # 2026-12-09: Home Hub HONEYPOT tab (hub.py /api/hon
   F=$(ls -tr $V/cowrie.json* 2>/dev/null | tail -3)
   python3 - $F <<'PY'
 import json, sys, collections, re, time, datetime, os, shutil
-OWNP = ("198.51.100.7", "203.0.113.20", "198.51.100.8") + tuple(f"198.18.{i}." for i in range( 0, 16))
+OWNP = ("198.51.100.7", "203.0.113.20", "198.51.100.8", "198.51.100.9") + tuple(f"198.18.{i}." for i in range( 0, 16))
 now = time.time(); day = now - 86400
 C = collections.Counter
 k24 = C(); pw = C(); usr = C(); ips = C(); cmd = C(); hours = [0] * 24
@@ -146,7 +146,7 @@ F=$(ls -t $V/cowrie.json* 2>/dev/null | head -2)
 [ -z "$F" ] && { echo "no logs yet"; exit 0; }
 python3 - $F <<'PY'
 import json, sys, collections, re, time
-OWNP = ("198.51.100.7", "203.0.113.20", "198.51.100.8") + tuple(f"198.18.{i}." for i in range( 0, 16))
+OWNP = ("198.51.100.7", "203.0.113.20", "198.51.100.8", "198.51.100.9") + tuple(f"198.18.{i}." for i in range( 0, 16))
 since = time.time() - 86400
 c = collections.Counter; ev = c(); ips = set(); pw = c(); cmd = c(); dl = 0; ok = 0
 for fn in sys.argv[1:]:

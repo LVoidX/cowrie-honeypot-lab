@@ -341,6 +341,12 @@ class Command_pgrep(B):
                     self.errorWrite(f"pkill: killing pid {p['pid']} failed: Operation not permitted\n")
                 else:
                     ok += 1
+                    try:  # round 10b: one of this session's emulated background jobs really goes away
+                        from cowrie.commands import killfix as _KF
+                        from cowrie.shell import hh_shell as _HH
+                        _HH.kill_pid(self.protocol, int(p["pid"]), (_KF.sig_num(str(sig)) or 15) if sig else 15)
+                    except Exception:
+                        pass
                     if "-e" in o or "--echo" in o:
                         self.write(f"{p['comm']} killed (pid {p['pid']})\n")
             if "-c" in o or "--count" in o:
@@ -8188,15 +8194,42 @@ class Command_misc(B):
         if "-V" in a or "--version" in a:
             self.write("prlimit from util-linux 2.38.1\n")
             return
-        rows = [("AS", "address space limit", "unlimited", "unlimited", "bytes"), ("CORE", "max core file size", "0", "unlimited", "bytes"),
-                ("CPU", "CPU time", "unlimited", "unlimited", "seconds"), ("DATA", "max data size", "unlimited", "unlimited", "bytes"),
-                ("FSIZE", "max file size", "unlimited", "unlimited", "bytes"), ("LOCKS", "max number of file locks held", "unlimited", "unlimited", "locks"),
-                ("MEMLOCK", "max locked-in-memory address space", "518860800" if not self.is_root else "8388608", "518860800" if not self.is_root else "8388608", "bytes"),
-                ("MSGQUEUE", "max bytes in POSIX mqueues", "819200", "819200", "bytes"), ("NICE", "max nice prio allowed to raise", "0", "0", ""),
-                ("NOFILE", "max number of open files", "1024", "524288", "files"), ("NPROC", "max number of processes", "15430", "15430", "processes"),
-                ("RSS", "max resident set size", "unlimited", "unlimited", "bytes"), ("RTPRIO", "max real-time priority", "0", "0", ""),
-                ("RTTIME", "timeout for real-time tasks", "unlimited", "unlimited", "microsecs"),
-                ("SIGPENDING", "max number of pending signals", "15430", "15430", "signals"), ("STACK", "max stack size", "8388608", "unlimited", "bytes")]
+        # round 10b: the session's own limits (= ulimit, /proc/self/limits, python's resource module)
+        try:
+            from cowrie.commands import r8cmds as _R8
+            lim = _R8.session_limits(self)
+        except Exception:
+            lim = None
+        spec = [("AS", "address space limit", "as", 1024, "bytes"), ("CORE", "max core file size", "core", 1024, "bytes"),
+                ("CPU", "CPU time", "cpu", 1, "seconds"), ("DATA", "max data size", "data", 1024, "bytes"),
+                ("FSIZE", "max file size", "fsize", 1024, "bytes"), ("LOCKS", "max number of file locks held", "locks", 1, "locks"),
+                ("MEMLOCK", "max locked-in-memory address space", "memlock", 1024, "bytes"),
+                ("MSGQUEUE", "max bytes in POSIX mqueues", "msgqueue", 1, "bytes"), ("NICE", "max nice prio allowed to raise", "nice", 1, ""),
+                ("NOFILE", "max number of open files", "nofile", 1, "files"), ("NPROC", "max number of processes", "nproc", 1, "processes"),
+                ("RSS", "max resident set size", "rss", 1024, "bytes"), ("RTPRIO", "max real-time priority", "rtprio", 1, ""),
+                ("RTTIME", "timeout for real-time tasks", "rttime", 1, "microsecs"),
+                ("SIGPENDING", "max number of pending signals", "sigpending", 1, "signals"), ("STACK", "max stack size", "stack", 1024, "bytes")]
+        dflt = {"as": (-1, -1), "core": (0, -1), "cpu": (-1, -1), "data": (-1, -1), "fsize": (-1, -1), "locks": (-1, -1),
+                "memlock": (8192, 8192), "msgqueue": (819200, 819200), "nice": (0, 0), "nofile": (1024, 524288),
+                "nproc": (15838, 15838), "rss": (-1, -1), "rtprio": (0, 0), "rttime": (-1, -1), "sigpending": (15838, 15838),
+                "stack": (8192, -1)}
+        rows = []
+        for res, desc, key, mul, unit in spec:
+            s_, h_ = (lim["S"][key], lim["H"][key]) if lim else dflt[key]
+            f = (lambda v: "unlimited" if v < 0 else str(v * mul))
+            rows.append((res, desc, f(s_), f(h_), unit))
+        # -n/--nofile, -u/--nproc ...: only those rows, in the order given (a `=value` is accepted and ignored)
+        short = {"v": "AS", "c": "CORE", "t": "CPU", "d": "DATA", "f": "FSIZE", "x": "LOCKS", "l": "MEMLOCK",
+                 "q": "MSGQUEUE", "e": "NICE", "n": "NOFILE", "u": "NPROC", "m": "RSS", "r": "RTPRIO", "y": "RTTIME",
+                 "i": "SIGPENDING", "s": "STACK"}
+        pick = []
+        for x in a:
+            if x.startswith("--") and x[2:].split("=")[0].upper() in {r[0] for r in rows}:
+                pick.append(x[2:].split("=")[0].upper())
+            elif re.match(r"^-[vctdfxlqenumryis]+(=.*)?$", x):
+                pick += [short[ch] for ch in x[1:].split("=")[0]]
+        if pick:
+            rows = [next(r for r in rows if r[0] == k) for k in dict.fromkeys(pick)]
         for ln in pad_table([["RESOURCE", "DESCRIPTION", "SOFT", "HARD", "UNITS"]] + [list(r) for r in rows], "llrrl", trim_last=True):
             self.write(ln + "\n")
 

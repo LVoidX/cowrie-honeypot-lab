@@ -50,9 +50,9 @@ FILES = [("cgroup", 0o444), ("cmdline", 0o444), ("comm", 0o644), ("environ", 0o4
 LIMITS = [("Max cpu time", "unlimited", "unlimited", "seconds"), ("Max file size", "unlimited", "unlimited", "bytes"),
           ("Max data size", "unlimited", "unlimited", "bytes"), ("Max stack size", "8388608", "unlimited", "bytes"),
           ("Max core file size", "0", "unlimited", "bytes"), ("Max resident set", "unlimited", "unlimited", "bytes"),
-          ("Max processes", "15362", "15362", "processes"), ("Max open files", "1024", "1048576", "files"),
+          ("Max processes", "15838", "15838", "processes"), ("Max open files", "1024", "524288", "files"),
           ("Max locked memory", "8388608", "8388608", "bytes"), ("Max address space", "unlimited", "unlimited", "bytes"),
-          ("Max file locks", "unlimited", "unlimited", "locks"), ("Max pending signals", "15362", "15362", "signals"),
+          ("Max file locks", "unlimited", "unlimited", "locks"), ("Max pending signals", "15838", "15838", "signals"),
           ("Max msgqueue size", "819200", "819200", "bytes"), ("Max nice priority", "0", "0", ""),
           ("Max realtime priority", "0", "0", ""), ("Max realtime timeout", "unlimited", "unlimited", "us")]
 
@@ -628,7 +628,7 @@ class ProcDyn:
             return b"0\\n"
         if name == "limits":
             out = "%-25s %-20s %-20s %-10s\\n" % ("Limit", "Soft Limit", "Hard Limit", "Units")
-            for n, soft, hard, unit in LIMITS:
+            for n, soft, hard, unit in _limit_rows(p):
                 out += "%-25s %-20s %-20s " % (n, soft, hard) + ("%-10s\\n" % unit if unit else "\\n")
             return out.encode()
         if name == "io":
@@ -1080,15 +1080,59 @@ def running_bg_jobs(p, now=None) -> list:
     return out
 
 
+# round 10b: /proc/<pid>/limits follows the session's `ulimit` settings (r8cmds keeps them in the shell's hh_bits,
+# in ulimit's units); without any `ulimit` call the defaults of a 4 GiB Debian 12 login: nproc/sigpending =
+# MemTotal/256 (kernel max_threads/2), nofile 1024/524288 (systemd), memlock 8 MiB, stack 8 MiB/unlimited.
+_LIM_MAP = [("Max cpu time", "cpu", 1), ("Max file size", "fsize", 1024), ("Max data size", "data", 1024),
+            ("Max stack size", "stack", 1024), ("Max core file size", "core", 1024), ("Max resident set", "rss", 1024),
+            ("Max processes", "nproc", 1), ("Max open files", "nofile", 1), ("Max locked memory", "memlock", 1024),
+            ("Max address space", "as", 1024), ("Max file locks", "locks", 1), ("Max pending signals", "sigpending", 1),
+            ("Max msgqueue size", "msgqueue", 1), ("Max nice priority", "nice", 1),
+            ("Max realtime priority", "rtprio", 1), ("Max realtime timeout", "rttime", 1)]
+
+
+def _limit_rows(p) -> list:
+    lim = None
+    for sh in reversed(list(getattr(p, "cmdstack", None) or [])):
+        st = sh.__dict__.get("hh_bits") if hasattr(sh, "__dict__") else None
+        if isinstance(st, dict) and isinstance(st.get("ulimit"), dict):
+            lim = st["ulimit"]
+            break
+    if lim is None:
+        return LIMITS
+    units = {r[0]: r[3] for r in LIMITS}
+    out = []
+    for name, key, mul in _LIM_MAP:
+        try:
+            s, h = lim["S"][key], lim["H"][key]
+        except Exception:
+            out.append(next(r for r in LIMITS if r[0] == name))
+            continue
+        f = (lambda v: "unlimited" if v < 0 else str(v * mul))
+        out.append((name, f(s), f(h), units.get(name, "")))
+    return out
+
+
 def _job_argv(j) -> list:
+    if j.get("argv"):  # round 10b: emulated jobs carry their real argv (no redirections, nohup exec'd away)
+        return list(j["argv"])
     txt = str(j.get("cmd") or "").strip()
     if txt.endswith("&"):
         txt = txt[:-1].strip()
     try:
         import shlex
-        return shlex.split(txt) or [txt]
+        argv = shlex.split(txt) or [txt]
     except Exception:
-        return txt.split() or [txt]
+        argv = txt.split() or [txt]
+    for i, a in enumerate(argv):  # cmdline never holds the redirections
+        if re.match(r"^\d*(>>?|<|&>>?|>&)", a):
+            argv = argv[:i] or argv
+            break
+    while len(argv) > 1 and (argv[0] in ("nohup", "/usr/bin/nohup") or re.match(r"^[A-Za-z_]\w*=", argv[0])):
+        argv = argv[1:]
+    if any(x in (";", "do", "done", "{", "}", "|", "&&", "||") or x.endswith(";") for x in argv):
+        argv = ["-bash"]  # a compound statement runs in a forked copy of the shell
+    return argv
 
 
 def shell_fds(p, sh, std, tty):
@@ -1185,7 +1229,8 @@ def bg_procs(p, now=None) -> list:
         vsz, rss = _vsz(name)
         u = dict(getattr(sh, "user", None) or {})
         out.append(_ps_row(pid=int(j["pid"]), ppid=int(getattr(sh, "pid", 0) or 0),
-                           user=u.get("username", s["user"] if s else "root"), uid=int(u.get("uid", 0) or 0), stat="S",
+                           user=u.get("username", s["user"] if s else "root"), uid=int(u.get("uid", 0) or 0),
+                           stat="T" if j.get("stopped") else str(j.get("stat") or "S"),
                            vsz=vsz, rss=rss, tty=tty, start=float(j.get("start") or now), args=" ".join(argv),
                            comm=name[:15], pgid=int(j["pid"]), sid=int(getattr(sh0, "pid", 0) or 0), tpgid=-1,
                            environ=dict(getattr(sh, "environ", {}) or {}), cwd=getattr(sh, "cwd", "/"),

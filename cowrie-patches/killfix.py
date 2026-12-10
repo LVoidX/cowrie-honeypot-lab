@@ -186,6 +186,11 @@ class Command_kill(Base):
                         self.errorWrite(f"kill: cannot find process \"{a}\"\n")
                     rc = 1
                     continue
+                v = j[1]
+                if isinstance(v, dict) and v.get("end") is not None and v["end"] <= __import__("time").time() and sig:
+                    self._err(v.get("pid"), "No such process")  # already finished, only not reported yet
+                    rc = 1
+                    continue
                 self._kill_job(j, sig)
                 continue
             try:
@@ -202,6 +207,10 @@ class Command_kill(Base):
                     die = 128 + sig
                 continue
             target = abs(pid) if pid < 0 else pid
+            jp = self._job_by_pid(jobs, target)  # round 10b: one of this shell's background jobs
+            if jp is not None and isinstance(jp[1], dict) and (jp[1].get("end") is None or jp[1]["end"] > __import__("time").time()):
+                self._kill_job(jp, sig)
+                continue
             p = table.get(target)
             if p is None and target == 0:
                 continue
@@ -248,7 +257,12 @@ class Command_kill(Base):
                 if isinstance(j, dict):
                     out += [(k, v) for k, v in j.items()]
                 elif isinstance(j, list):
-                    out += list(enumerate(j, 1))
+                    for i, v in enumerate(j, 1):
+                        if isinstance(v, dict) and "n" in v:  # hh_shell job: its own job number
+                            if not any(w is v for _k, w in out):
+                                out.append((v["n"], v))
+                        else:
+                            out.append((i, v))
         return out
 
     @staticmethod
@@ -269,7 +283,13 @@ class Command_kill(Base):
             for k, v in jobs:
                 if str(k) == s or str(getattr(v, "num", v.get("num") if isinstance(v, dict) else "")) == s:
                     return (k, v)
-        return None
+            return None
+        hits = []
+        for k, v in jobs:  # %name (command starts with) / %?text (contains)
+            c = str(v.get("cmd", "") if isinstance(v, dict) else getattr(v, "cmd", ""))
+            if (s.startswith("?") and s[1:] in c) or (not s.startswith("?") and c.startswith(s)):
+                hits.append((k, v))
+        return hits[0] if len(hits) == 1 else None
 
     def _job_by_pid(self, jobs, pid):
         for k, v in jobs:
@@ -281,6 +301,13 @@ class Command_kill(Base):
         if sig == 0:
             return
         k, v = job
+        if isinstance(v, dict) and "pid" in v:  # round 10b: hh_shell job table entry
+            try:
+                from cowrie.shell import hh_shell as _HH
+                _HH.kill_job(v, sig)
+            except Exception:
+                pass
+            return
         for meth in ("kill", "terminate", "cancel"):
             fn = getattr(v, meth, None)
             if callable(fn):
