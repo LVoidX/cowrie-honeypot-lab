@@ -4,6 +4,12 @@
 
 > All hostnames, users, IPs and credentials in this repo are renamed or placeholders, see [RENAMED.md](RENAMED.md).
 
+## Live map
+
+[![Where the attacks come from](writeups/img/attack-map.png)](https://lvoidx.github.io/cowrie-honeypot-lab/map/)
+
+Countries only, updated daily-ish, no IPs or timings on purpose (a live feed would give the honeypot away).
+
 ## What's in here
 
 | Folder | What it is |

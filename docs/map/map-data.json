@@ -1,0 +1,807 @@
+{
+ "updated": "2026-12-10",
+ "period": {
+  "from": "2026-12-08",
+  "to": "2026-12-09",
+  "days": [
+   "2026-12-08",
+   "2026-12-09"
+  ]
+ },
+ "target": {
+  "label": "honeypot (EU)",
+  "lat": 52.2,
+  "lon": 5.3
+ },
+ "totals": {
+  "connections": 5859,
+  "ips": 243,
+  "countries": 43,
+  "logins": 2476,
+  "login_attempts": 5487,
+  "malware": 1705
+ },
+ "countries": [
+  {
+   "cc": "NL",
+   "name": "The Netherlands",
+   "iso_num": "528",
+   "lat": 52.25,
+   "lon": 5.6,
+   "connections": 2058,
+   "ips": 15,
+   "logins": 177,
+   "login_attempts": 2126,
+   "malware": 4,
+   "daily": [
+    80,
+    1978
+   ]
+  },
+  {
+   "cc": "FR",
+   "name": "France",
+   "iso_num": "250",
+   "lat": 46.6,
+   "lon": 2.4,
+   "connections": 1835,
+   "ips": 24,
+   "logins": 1295,
+   "login_attempts": 1794,
+   "malware": 0,
+   "daily": [
+    9,
+    1826
+   ]
+  },
+  {
+   "cc": "VN",
+   "name": "Vietnam",
+   "iso_num": "704",
+   "lat": 16.0,
+   "lon": 107.0,
+   "connections": 1065,
+   "ips": 2,
+   "logins": 711,
+   "login_attempts": 958,
+   "malware": 1680,
+   "daily": [
+    83,
+    982
+   ]
+  },
+  {
+   "cc": "AD",
+   "name": "Andorra",
+   "iso_num": null,
+   "lat": 42.55,
+   "lon": 1.6,
+   "connections": 200,
+   "ips": 5,
+   "logins": 189,
+   "login_attempts": 194,
+   "malware": 0,
+   "daily": [
+    28,
+    172
+   ]
+  },
+  {
+   "cc": "PK",
+   "name": "Pakistan",
+   "iso_num": "586",
+   "lat": 29.97,
+   "lon": 69.41,
+   "connections": 188,
+   "ips": 9,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    98,
+    90
+   ]
+  },
+  {
+   "cc": "US",
+   "name": "United States",
+   "iso_num": "840",
+   "lat": 39.5,
+   "lon": -98.5,
+   "connections": 124,
+   "ips": 69,
+   "logins": 14,
+   "login_attempts": 24,
+   "malware": 6,
+   "daily": [
+    37,
+    87
+   ]
+  },
+  {
+   "cc": "GB",
+   "name": "United Kingdom",
+   "iso_num": "826",
+   "lat": 53.0,
+   "lon": -1.8,
+   "connections": 66,
+   "ips": 12,
+   "logins": 36,
+   "login_attempts": 101,
+   "malware": 10,
+   "daily": [
+    10,
+    56
+   ]
+  },
+  {
+   "cc": "KR",
+   "name": "South Korea",
+   "iso_num": "410",
+   "lat": 36.43,
+   "lon": 127.82,
+   "connections": 46,
+   "ips": 9,
+   "logins": 19,
+   "login_attempts": 63,
+   "malware": 0,
+   "daily": [
+    0,
+    46
+   ]
+  },
+  {
+   "cc": "RU",
+   "name": "Russia",
+   "iso_num": "643",
+   "lat": 61.5,
+   "lon": 96.0,
+   "connections": 39,
+   "ips": 4,
+   "logins": 1,
+   "login_attempts": 36,
+   "malware": 0,
+   "daily": [
+    0,
+    39
+   ]
+  },
+  {
+   "cc": "CN",
+   "name": "China",
+   "iso_num": "156",
+   "lat": 36.61,
+   "lon": 103.87,
+   "connections": 32,
+   "ips": 13,
+   "logins": 8,
+   "login_attempts": 101,
+   "malware": 0,
+   "daily": [
+    2,
+    30
+   ]
+  },
+  {
+   "cc": "UA",
+   "name": "Ukraine",
+   "iso_num": "804",
+   "lat": 49.15,
+   "lon": 31.23,
+   "connections": 24,
+   "ips": 15,
+   "logins": 2,
+   "login_attempts": 2,
+   "malware": 0,
+   "daily": [
+    7,
+    17
+   ]
+  },
+  {
+   "cc": "BE",
+   "name": "Belgium",
+   "iso_num": "056",
+   "lat": 50.65,
+   "lon": 4.58,
+   "connections": 22,
+   "ips": 6,
+   "logins": 4,
+   "login_attempts": 6,
+   "malware": 0,
+   "daily": [
+    0,
+    22
+   ]
+  },
+  {
+   "cc": "TW",
+   "name": "Taiwan",
+   "iso_num": "158",
+   "lat": 23.74,
+   "lon": 120.97,
+   "connections": 20,
+   "ips": 1,
+   "logins": 0,
+   "login_attempts": 20,
+   "malware": 0,
+   "daily": [
+    0,
+    20
+   ]
+  },
+  {
+   "cc": "IN",
+   "name": "India",
+   "iso_num": "356",
+   "lat": 22.92,
+   "lon": 79.59,
+   "connections": 17,
+   "ips": 2,
+   "logins": 1,
+   "login_attempts": 15,
+   "malware": 0,
+   "daily": [
+    1,
+    16
+   ]
+  },
+  {
+   "cc": "BR",
+   "name": "Brazil",
+   "iso_num": "076",
+   "lat": -10.81,
+   "lon": -53.05,
+   "connections": 16,
+   "ips": 5,
+   "logins": 4,
+   "login_attempts": 13,
+   "malware": 5,
+   "daily": [
+    0,
+    16
+   ]
+  },
+  {
+   "cc": "DE",
+   "name": "Germany",
+   "iso_num": "276",
+   "lat": 51.13,
+   "lon": 10.29,
+   "connections": 13,
+   "ips": 9,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    1,
+    12
+   ]
+  },
+  {
+   "cc": "AR",
+   "name": "Argentina",
+   "iso_num": "032",
+   "lat": -35.22,
+   "lon": -65.15,
+   "connections": 9,
+   "ips": 5,
+   "logins": 1,
+   "login_attempts": 1,
+   "malware": 0,
+   "daily": [
+    1,
+    8
+   ]
+  },
+  {
+   "cc": "CI",
+   "name": "Ivory Coast",
+   "iso_num": "384",
+   "lat": 7.55,
+   "lon": -5.61,
+   "connections": 9,
+   "ips": 1,
+   "logins": 1,
+   "login_attempts": 9,
+   "malware": 0,
+   "daily": [
+    0,
+    9
+   ]
+  },
+  {
+   "cc": "BD",
+   "name": "Bangladesh",
+   "iso_num": "050",
+   "lat": 23.84,
+   "lon": 90.27,
+   "connections": 8,
+   "ips": 4,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    2,
+    6
+   ]
+  },
+  {
+   "cc": "MA",
+   "name": "Morocco",
+   "iso_num": "504",
+   "lat": 29.89,
+   "lon": -8.42,
+   "connections": 8,
+   "ips": 3,
+   "logins": 1,
+   "login_attempts": 1,
+   "malware": 0,
+   "daily": [
+    0,
+    8
+   ]
+  },
+  {
+   "cc": "JP",
+   "name": "Japan",
+   "iso_num": "392",
+   "lat": 36.02,
+   "lon": 136.88,
+   "connections": 7,
+   "ips": 1,
+   "logins": 1,
+   "login_attempts": 7,
+   "malware": 0,
+   "daily": [
+    0,
+    7
+   ]
+  },
+  {
+   "cc": "CL",
+   "name": "Chile",
+   "iso_num": "152",
+   "lat": -33.5,
+   "lon": -71.0,
+   "connections": 5,
+   "ips": 2,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    0,
+    5
+   ]
+  },
+  {
+   "cc": "ID",
+   "name": "Indonesia",
+   "iso_num": "360",
+   "lat": -0.25,
+   "lon": 114.02,
+   "connections": 5,
+   "ips": 1,
+   "logins": 1,
+   "login_attempts": 4,
+   "malware": 0,
+   "daily": [
+    0,
+    5
+   ]
+  },
+  {
+   "cc": "HK",
+   "name": "Hong Kong",
+   "iso_num": null,
+   "lat": 22.32,
+   "lon": 114.17,
+   "connections": 4,
+   "ips": 3,
+   "logins": 1,
+   "login_attempts": 1,
+   "malware": 0,
+   "daily": [
+    0,
+    4
+   ]
+  },
+  {
+   "cc": "LT",
+   "name": "Lithuania",
+   "iso_num": "440",
+   "lat": 55.28,
+   "lon": 23.88,
+   "connections": 4,
+   "ips": 2,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    0,
+    4
+   ]
+  },
+  {
+   "cc": "LV",
+   "name": "Latvia",
+   "iso_num": "428",
+   "lat": 56.81,
+   "lon": 24.83,
+   "connections": 4,
+   "ips": 1,
+   "logins": 4,
+   "login_attempts": 4,
+   "malware": 0,
+   "daily": [
+    0,
+    4
+   ]
+  },
+  {
+   "cc": "AE",
+   "name": "United Arab Emirates",
+   "iso_num": "784",
+   "lat": 23.87,
+   "lon": 54.21,
+   "connections": 3,
+   "ips": 2,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    1,
+    2
+   ]
+  },
+  {
+   "cc": "GE",
+   "name": "Georgia",
+   "iso_num": "268",
+   "lat": 42.16,
+   "lon": 43.48,
+   "connections": 3,
+   "ips": 1,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    3,
+    0
+   ]
+  },
+  {
+   "cc": "MY",
+   "name": "Malaysia",
+   "iso_num": "458",
+   "lat": 3.55,
+   "lon": 114.68,
+   "connections": 3,
+   "ips": 1,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    0,
+    3
+   ]
+  },
+  {
+   "cc": "IR",
+   "name": "Iran",
+   "iso_num": "364",
+   "lat": 32.52,
+   "lon": 54.29,
+   "connections": 2,
+   "ips": 2,
+   "logins": 1,
+   "login_attempts": 2,
+   "malware": 0,
+   "daily": [
+    0,
+    2
+   ]
+  },
+  {
+   "cc": "TR",
+   "name": "Turkey",
+   "iso_num": "792",
+   "lat": 38.99,
+   "lon": 35.39,
+   "connections": 2,
+   "ips": 2,
+   "logins": 1,
+   "login_attempts": 1,
+   "malware": 0,
+   "daily": [
+    0,
+    2
+   ]
+  },
+  {
+   "cc": "AL",
+   "name": "Albania",
+   "iso_num": "008",
+   "lat": 41.14,
+   "lon": 20.03,
+   "connections": 2,
+   "ips": 1,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    0,
+    2
+   ]
+  },
+  {
+   "cc": "OM",
+   "name": "Oman",
+   "iso_num": "512",
+   "lat": 20.58,
+   "lon": 56.1,
+   "connections": 2,
+   "ips": 1,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    0,
+    2
+   ]
+  },
+  {
+   "cc": "PT",
+   "name": "Portugal",
+   "iso_num": "620",
+   "lat": 39.63,
+   "lon": -8.06,
+   "connections": 2,
+   "ips": 1,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    0,
+    2
+   ]
+  },
+  {
+   "cc": "TN",
+   "name": "Tunisia",
+   "iso_num": "788",
+   "lat": 34.17,
+   "lon": 9.53,
+   "connections": 2,
+   "ips": 1,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    0,
+    2
+   ]
+  },
+  {
+   "cc": "UZ",
+   "name": "Uzbekistan",
+   "iso_num": "860",
+   "lat": 41.75,
+   "lon": 63.2,
+   "connections": 2,
+   "ips": 1,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    0,
+    2
+   ]
+  },
+  {
+   "cc": "VE",
+   "name": "Venezuela",
+   "iso_num": "862",
+   "lat": 7.16,
+   "lon": -66.16,
+   "connections": 2,
+   "ips": 1,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    0,
+    2
+   ]
+  },
+  {
+   "cc": "CO",
+   "name": "Colombia",
+   "iso_num": "170",
+   "lat": 3.93,
+   "lon": -73.08,
+   "connections": 1,
+   "ips": 1,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    1,
+    0
+   ]
+  },
+  {
+   "cc": "IE",
+   "name": "Ireland",
+   "iso_num": "372",
+   "lat": 53.18,
+   "lon": -8.01,
+   "connections": 1,
+   "ips": 1,
+   "logins": 0,
+   "login_attempts": 1,
+   "malware": 0,
+   "daily": [
+    0,
+    1
+   ]
+  },
+  {
+   "cc": "IT",
+   "name": "Italy",
+   "iso_num": "380",
+   "lat": 43.47,
+   "lon": 12.22,
+   "connections": 1,
+   "ips": 1,
+   "logins": 1,
+   "login_attempts": 1,
+   "malware": 0,
+   "daily": [
+    0,
+    1
+   ]
+  },
+  {
+   "cc": "LK",
+   "name": "Sri Lanka",
+   "iso_num": "144",
+   "lat": 7.7,
+   "lon": 80.67,
+   "connections": 1,
+   "ips": 1,
+   "logins": 0,
+   "login_attempts": 0,
+   "malware": 0,
+   "daily": [
+    0,
+    1
+   ]
+  },
+  {
+   "cc": "SG",
+   "name": "Singapore",
+   "iso_num": null,
+   "lat": 1.35,
+   "lon": 103.82,
+   "connections": 1,
+   "ips": 1,
+   "logins": 1,
+   "login_attempts": 1,
+   "malware": 0,
+   "daily": [
+    0,
+    1
+   ]
+  },
+  {
+   "cc": "SN",
+   "name": "Senegal",
+   "iso_num": "686",
+   "lat": 14.35,
+   "lon": -14.51,
+   "connections": 1,
+   "ips": 1,
+   "logins": 1,
+   "login_attempts": 1,
+   "malware": 0,
+   "daily": [
+    0,
+    1
+   ]
+  }
+ ],
+ "networks": {
+  "window": "period",
+  "top": [
+   {
+    "asn": "AS198364 BANATSYNC SRL",
+    "connections": 3599,
+    "ips": 15
+   },
+   {
+    "asn": "AS131366 Lanit Technology and Communication Joint Stock Company",
+    "connections": 1061,
+    "ips": 1
+   },
+   {
+    "asn": "AS206264 Amarutu Technology Ltd",
+    "connections": 201,
+    "ips": 1
+   },
+   {
+    "asn": "AS48090 TECHOFF SRV LIMITED",
+    "connections": 200,
+    "ips": 5
+   },
+   {
+    "asn": "AS47890 UNMANAGED LTD",
+    "connections": 114,
+    "ips": 8
+   },
+   {
+    "asn": "AS9541 Cyber Internet Services (Private) Limited",
+    "connections": 74,
+    "ips": 3
+   },
+   {
+    "asn": "AS14061 DigitalOcean, LLC",
+    "connections": 37,
+    "ips": 8
+   },
+   {
+    "asn": "AS396982 Google LLC",
+    "connections": 28,
+    "ips": 22
+   },
+   {
+    "asn": "AS4766 Korea Telecom",
+    "connections": 28,
+    "ips": 7
+   },
+   {
+    "asn": "AS132165 Connect Communication",
+    "connections": 25,
+    "ips": 1
+   }
+  ]
+ },
+ "passwords": {
+  "window": "24h",
+  "top": [
+   {
+    "password": "123456",
+    "count": 1084
+   },
+   {
+    "password": "1234",
+    "count": 384
+   },
+   {
+    "password": "888888",
+    "count": 300
+   },
+   {
+    "password": "0000",
+    "count": 297
+   },
+   {
+    "password": "xc12345",
+    "count": 291
+   },
+   {
+    "password": "123",
+    "count": 127
+   },
+   {
+    "password": "12345",
+    "count": 112
+   }
+  ]
+ },
+ "notes": "Per-country counts over whole days; IPs, cities, usernames and times are left out on purpose. logins = accepted logins, login_attempts = failed + accepted. Positions are country centroids. networks = top ASNs by connections (window 'period' = the same whole days, '24h' = the 24 hours before the update). passwords = most tried passwords in the 24 hours before the update, totals only.",
+ "attribution": {
+  "geolocation": "IP geolocation and ASN data by DB-IP (https://db-ip.com), CC BY 4.0",
+  "map": "Natural Earth via world-atlas (countries-110m)"
+ }
+}
