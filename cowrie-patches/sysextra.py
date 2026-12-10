@@ -1915,6 +1915,17 @@ class _Down(float):
     """Logout time of a session ended by a reboot (`last` prints 'down')."""
 
 
+def _burst_follower(scan, sid, r, bs) -> bool:
+    """round 11b: a pty login that began while an earlier pty login from the same source was still on (procdyn._FOLLOW)."""
+    st = r["start"]
+    for k, o in scan.items():
+        if k == sid or o.get("ip") != r.get("ip") or not o.get("pty") or not o.get("start") or o["start"] < bs:
+            continue
+        if (o["start"], k) < (st, sid) and (o.get("end") is None or o["end"] > st):
+            return True
+    return False
+
+
 class Visit:
     """The history as one visitor sees it: its own earlier logins + this login added, session numbers filled in."""
 
@@ -2009,6 +2020,8 @@ class Visit:
                 continue
             if ls["ip"] == mine:
                 continue  # the same client: shown as itself (see `live` in _setup)
+            if ls.get("follow"):
+                continue  # round 11b: 2nd+ login of a burst from one source (procdyn._FOLLOW)
             lp = int(getattr(q, "login_pid", 0) or 0)
             st = float(ls["t"]) - 0.12  # sshd logs "Accepted" just before it writes utmp (= w / utmpdump)
             add(ls["sid"], st, None, ls["user"], (lp - 6) if lp else shift_pid(proto, H.place(st), st), f"pts/{ls['pts']}")
@@ -2016,6 +2029,10 @@ class Visit:
             st = r["start"]
             if not st or st < cut - 4 * 3600 or st < bs or sid == me or sid in out or r["ip"] == mine or not r["pty"]:
                 continue
+            if _pd.is_follower(sid):
+                continue
+            if _pd.login_t(sid) is None and _burst_follower(scan, sid, r, bs):
+                continue  # not in this run's registry (restart): same rule from the log times
             en = r["end"]
             if en is None:
                 if st >= _LG_START:

@@ -1141,6 +1141,17 @@ def login_t(sid):
     return _LOGIN_T.get(str(sid or ""))
 
 
+# round 11b (audit a9: "three root sessions from 10.0.3.14 opened in the same second as my login"): bots open
+# several logins at once from one address (telnet triples). To another visitor that burst reads as one scripted
+# shadow of their own login, so only the first login of a burst is shown to others: a pty login that starts while an
+# earlier pty login from the same source is still on is a "follower" (its own client still sees all of them).
+_FOLLOW: dict = {}  # cowrie session id -> 1
+
+
+def is_follower(sid) -> bool:
+    return str(sid or "") in _FOLLOW
+
+
 def _alive(p) -> bool:
     return p is not None and getattr(p, "fs", None) is not None and getattr(p, "terminal", None) is not None
 
@@ -1196,6 +1207,13 @@ def register(p) -> dict:
                  ip=str(getattr(p, "realClientIP", "") or ""), port=int(getattr(p, "realClientPort", 0) or 0),
                  t=float(getattr(p, "logintime", 0) or _time.time()), pts=pts, seq=_SEQ[0], sid=sid)
         _SESS[id(p)] = s
+        if pts is not None and s["ip"] and any(x["pts"] is not None and x["ip"] == s["ip"] for x in live):
+            s["follow"] = True
+            if sid:
+                _FOLLOW[sid] = 1
+                if len(_FOLLOW) > 6000:
+                    for k in list(_FOLLOW)[:2000]:
+                        del _FOLLOW[k]
         if sid and pts is not None:
             _PTS_LOG[sid] = f"pts/{pts}"
             _LOGIN_T[sid] = s["t"]
@@ -1259,7 +1277,7 @@ def shown_ip(s, viewer) -> str:
 def visible(s, viewer) -> bool:
     """Is that login on this box as `viewer` sees it? Its own client's logins always; another visitor's only with a
     pty (an interactive admin login via the bastion; their exec channels get no journal/wtmp story)."""
-    return (not _foreign(s, viewer)) or s["pts"] is not None
+    return (not _foreign(s, viewer)) or (s["pts"] is not None and not s.get("follow"))
 
 
 def shown_port(s, viewer) -> int:
@@ -1939,7 +1957,7 @@ def utmp_bytes(p) -> bytes:
     recs = [_ut(2, 0, "~", "~~", "reboot", krel, b), _ut(1, 53, "~", "~~", "runlevel", krel, b + 11.2)]
     for s in sorted([x for x in sessions() if x["pts"] is not None], key=lambda x: x["pts"]):
         q = s["ref"]()
-        if q is None:
+        if q is None or not visible(s, p):
             continue
         line = f"pts/{s['pts']}"
         ip = shown_ip(s, p)

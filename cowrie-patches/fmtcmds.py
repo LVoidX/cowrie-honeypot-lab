@@ -2417,7 +2417,7 @@ def _live(cmd: HoneyPotCommand, prog: str = "w") -> list:
     prog = str(getattr(getattr(cmd, "pp", None), "argv0", None) or prog)
     for s in (pd.sessions() if pd is not None else []):
         q = s["ref"]()
-        if q is None or s["pts"] is None:
+        if q is None or s["pts"] is None or (q is not me and not pd.visible(s, me)):
             continue
         mine = q is me
         stack = list(getattr(q, "cmdstack", None) or [])

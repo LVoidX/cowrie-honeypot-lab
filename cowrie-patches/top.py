@@ -37,7 +37,7 @@ class Command_top(HoneyPotCommand):
     def _users(self) -> int:
         try:
             from cowrie.shell import procdyn as _pd
-            return max(1, sum(1 for s in _pd.sessions() if s["pts"] is not None))
+            return max(1, sum(1 for s in _pd.sessions() if s["pts"] is not None and _pd.visible(s, self.protocol)))
         except Exception:
             return 1
 

@@ -1567,6 +1567,33 @@ def _key(proto) -> str:
     return hashlib.sha256(f"hh-hist|{ip}|{user}".encode()).hexdigest()[:24]
 
 
+def _pristine_hist(path):
+    """The history file as the image ships it (honeyfs file or pickle contents), b"" if it has none, None if unknown."""
+    try:
+        from cowrie.core import honeyfs
+        from cowrie.core.config import CowrieConfig
+        from cowrie.shell import fs as F
+        node = honeyfs.get_tree()
+        for piece in [x for x in path.split("/") if x]:
+            if not isinstance(node, list) or node[F.A_TYPE] != F.T_DIR:
+                return b""
+            node = next((c for c in node[F.A_CONTENTS] if c[F.A_NAME] == piece), None)
+            if node is None:
+                return b""
+        if node[F.A_TYPE] != F.T_FILE:
+            return b""
+        if isinstance(node[F.A_CONTENTS], (bytes, bytearray)):
+            return bytes(node[F.A_CONTENTS])
+        cp = CowrieConfig.get("honeypot", "contents_path", fallback="")
+        real = os.path.join(cp, path.lstrip("/")) if cp else ""
+        if real and os.path.isfile(real):
+            with open(real, "rb") as f:
+                return f.read()
+        return b""
+    except Exception:
+        return None
+
+
 def hist_load(proto) -> None:
     try:
         shell = proto.cmdstack[0]
@@ -1591,6 +1618,11 @@ def hist_load(proto) -> None:
                 base = bytes(fs.file_contents(path) or b"")
         except Exception:
             node = None
+        pristine = _pristine_hist(path)
+        if pristine is not None and saved:
+            # round 11b (audit a9: mark's history repeated in blocks): the base is the image's file, never the session's
+            # copy - hh-persist restores /home with last time's merged file, and adding `saved` to that doubled it
+            base = pristine
         lines = base.decode("utf-8", "replace").splitlines()
         if saved:
             lines = (lines + saved)[-HIST_MAX_FILE:]

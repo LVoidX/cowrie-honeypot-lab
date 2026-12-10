@@ -210,3 +210,8 @@ Three parallel agents (shell / filesystem / logs+system), each with its own file
   (never their real IP), one shared PID counter, matching journal/ss/last/utmp entries; wtmp stable since Oct 26,
   `last -f`/`lastb -f`/utmpdump work; journal timestamps get deterministic jitter; grep no longer silently stops on
   big inputs; README toned down (trail pointer unchanged).
+- 11b (realism review a9, first-look walkthrough: fooled ~15-20 commands, then 90%): MySQL-dump canarytoken REMOVED
+  (owner's call; decoding its base64 showed canarytokens.com) - the dump is now an ordinary 0600 mysqldump with more
+  tables; AWS key canary kept. Bot login bursts (several parallel root logins) now show as one foreign session.
+  Per-IP history no longer doubles on every login. README explains the dates (OCI host move Oct 26, planned
+  reboot Nov 4) and ends with a plain "old folder, check before deleting" line (trail unchanged).
