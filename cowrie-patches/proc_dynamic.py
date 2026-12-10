@@ -97,6 +97,17 @@ def attach(protocol: Any) -> None:
         register(protocol)  # round 10: claim the lowest free pts/N now, like sshd's openpty() at login
     except Exception:
         pass
+    try:  # round 11: every keystroke (ssh pty, telnet, exec stdin) stamps the session's last input (w IDLE)
+        if "hh_kr" not in protocol.__dict__:
+            _kr = protocol.keystrokeReceived
+
+            def _hh_kr(keyID, modifier, _kr=_kr, _d=protocol.__dict__):
+                _d["hh_last_input"] = _time.time()
+                return _kr(keyID, modifier)
+            protocol.__dict__["hh_kr"] = True
+            protocol.keystrokeReceived = _hh_kr
+    except Exception:
+        pass
 
 
 def _sx_session(p) -> int:
@@ -352,7 +363,9 @@ class ProcDyn:
                   _node("ns", T_DIR, uid, gid, 0o40511, t,
                         [_link(n, f"{n.split('_')[0]}:[{ino}]", t, uid=uid, gid=gid) for n, ino in NS]),
                   _node("net", T_DIR, uid, gid, 0o40555, t, [_node(n_, T_FILE, 0, 0, 0o100444, t) for n_ in NETFILES])]
-        task = _node("task", T_DIR, uid, gid, 0o40555, t, [_node(str(pr.pid), T_DIR, uid, gid, 0o40555, t, files)])
+        # round 11: a multi-threaded daemon has one task/<tid> per thread (= Threads: in status, NLWP, loadavg)
+        tids = [pr.pid] + _extra_tids(self.proto(), pr.pid)
+        task = _node("task", T_DIR, uid, gid, 0o40555, t, [_node(str(x), T_DIR, uid, gid, 0o40555, t, files) for x in tids])
         return _node(str(pr.pid), T_DIR, uid, gid, 0o40555, t, files + [task])
 
     def _kernel_extra(self, p):
@@ -476,8 +489,13 @@ class ProcDyn:
             extra += [self._piddir(pr) for pr in procs.values()]
             have = {x[A_NAME] for x in base[A_CONTENTS]}
             extra += [_x_topnode(self, p, n) for n in TOPFILES if n not in have]
-            return self._with(base, extra)
+            kx, kd = _kw_dirs(self, p, base)
+            return self._with(base, extra + kx, drop=["pressure"] + kd)
         name = pieces[1]
+        if name == "pressure":
+            # round 11: Debian's 6.1 is built with CONFIG_PSI_DEFAULT_DISABLED=y and /proc/cmdline has no psi=1, so
+            # psi_proc_init() never creates /proc/pressure (the 0666 cpu/io/memory files came from another distro)
+            return None
         if name in ("self", "thread-self") or name in self.TOP_LINKS:
             if len(pieces) == 2 and not follow:
                 reader = p.cmdstack[-1].pid
@@ -509,7 +527,7 @@ class ProcDyn:
             procs = self.procs(p)
             pr = procs.get(int(name))
             if pr is None:
-                return MISS
+                return _static_pid_node(self, p, pieces, follow)
             node = self._piddir(pr)
             return self._walk(node, pieces[2:], follow) if len(pieces) > 2 else node
         return MISS
@@ -544,7 +562,7 @@ class ProcDyn:
             pid = int(pieces[1])
             pr = self.procs(p).get(pid)
             if pr is None:
-                return None
+                return _static_pid_file(self, p, pid, pieces[2:])
             rest = pieces[2:]
             if rest[:2] == ["task", str(pid)]:
                 rest = rest[2:]
@@ -595,6 +613,7 @@ class ProcDyn:
             for key, val in (("VmPeak", size), ("VmSize", size), ("VmHWM", rss), ("VmRSS", rss), ("RssAnon", anon),
                              ("RssFile", rss - anon)):
                 s = re.sub(rf"^{key}:\\t *\\d+ kB$", f"{key}:\\t{val:8d} kB", s, flags=re.M)
+            s = re.sub(r"^Threads:\\t\\d+$", f"Threads:\\t{nlwp(p, pr.pid)}", s, flags=re.M)
             return s.encode()
         if name == "stat":
             s = procfs.self_stat(view).decode()
@@ -604,6 +623,7 @@ class ProcDyn:
             if len(f) == 2:
                 rest = f[1].split(" ")
                 if len(rest) > 21:
+                    rest[17] = str(nlwp(p, pr.pid))  # num_threads (field 20)
                     rest[20] = str(size * 1024)  # vsize (field 23)
                     rest[21] = str(rss // 4)  # rss pages (field 24)
                 s = f[0] + ") " + " ".join(rest)
@@ -731,10 +751,170 @@ def _maps(pr) -> str:
     return "\n".join(out) + "\n"
 
 
-def _smaps(pr) -> str:
+# ---------------------------------------------------------------- round 11: maps of the binary that reads them
+# Blind audit 8, tell 6: `cat /proc/self/maps` showed bash's layout (libtinfo, 29 lines) with an inode that wasn't
+# /usr/bin/cat's `ls -i`. Now the layout is built from the process's own exe: its real path (usrmerge), the same
+# inode ls -i / stat give, segment sizes from the file's size, the libraries ldd lists for it (each with its own inode
+# and per-library segment split), locale-archive only for programs that call setlocale, one ASLR layout per pid.
+_NO_LOCALE = ("dash", "sh", "systemd", "(sd-pam)", "sshd", "cron", "agetty", "init")
+_LIBC_SEGS = ((0x26000, "r--p"), (0x155000, "r-xp"), (0x53000, "r--p"), (0x4000, "r--p"), (0x2000, "rw-p"))
+_LD_SEGS = ((0x1000, "r--p"), (0x25000, "r-xp"), (0xa000, "r--p"), (0x2000, "r--p"), (0x2000, "rw-p"))
+
+
+def _pg(n):
+    return max(0x1000, (int(n) + 0xfff) & ~0xfff)
+
+
+def _elf_segs(size, rng):
+    """(length, perms) of an ELF's PT_LOAD mappings: headers+dynsym r--p, .text r-xp, .rodata r--p, RELRO, data."""
+    size = max(int(size or 0), 0x6000)
+    hdr = _pg(size * rng.uniform(0.05, 0.11))
+    text = _pg(size * rng.uniform(0.52, 0.66))
+    ro = _pg(size * rng.uniform(0.17, 0.27))
+    relro = _pg(size * rng.uniform(0.004, 0.02))
+    data = _pg(size * rng.uniform(0.003, 0.012))
+    return ((hdr, "r--p"), (text, "r-xp"), (ro, "r--p"), (relro, "r--p"), (data, "rw-p"))
+
+
+def _maps_v2(pr, fs=None) -> str:
+    import posixpath as _pp
+    exe = pr.exe or "/usr/bin/bash"
+    rng = random.Random(f"maps:{pr.pid}:{exe}")
+    try:
+        from cowrie.commands import fmtcmds as _fm
+    except Exception:
+        _fm = None
+
+    def real(path):
+        if fs is None or _fm is None:
+            return path
+        try:
+            rp = _fm._real_path(path, fs, True)
+            return rp if fs.exists(rp) else path
+        except Exception:
+            return path
+
+    def ino(path):
+        if _fm is not None and fs is not None:
+            try:
+                return _fm._ino(path, fs, follow=True)
+            except Exception:
+                pass
+        import zlib
+        return 12 + zlib.crc32(path.encode()) % 1900000
+
+    def fsize(path, dflt):
+        try:
+            n = fs.getfile(path) if fs is not None else None
+            if n is not None and n[4]:
+                return int(n[4])
+        except Exception:
+            pass
+        return dflt
+
+    out = []
+
+    def add(a, ln, perm, off, path, inode):
+        line = f"{a:08x}-{a + ln:08x} {perm} {off:08x} {'08:01' if inode else '00:00'} {inode}"
+        out.append((line.ljust(73) + path) if path else line)
+
+    rexe = real(exe)
+    base = _pp.basename(rexe)
+    pie = (0x55 + rng.randrange(0, 2)) << 40 | rng.randrange(0x100000, 0xfffffff) << 12
+    a, off = pie, 0
+    ei = ino(rexe)
+    segs = _elf_segs(fsize(rexe, 0x24000), rng)
+    for ln, perm in segs:
+        add(a, ln, perm, off, rexe, ei)
+        a += ln
+        off += ln
+    if segs[0][0] + segs[1][0] > 0x40000:                     # .bss of the bigger programs
+        add(a, _pg(rng.randrange(0x2000, 0xc000)), "rw-p", 0, "", 0)
+    heap = a + (rng.randrange(0x200, 0x2000) << 12)
+    add(heap, _pg(rng.choice((0x21000, 0x21000, 0x42000, 0x63000)) if base not in ("bash", "python3.11") else
+                  rng.randrange(0x90000, 0x180000)), "rw-p", 0, "[heap]", 0)
+    # mmap area, top-down: ld.so highest, libraries below it in load order, then locale-archive, then anon
+    try:
+        from cowrie.commands import binstubs as _bs
+        libs = list(_bs.LDD_LIBS.get(base, ["libc.so.6"]))
+    except Exception:
+        libs = ["libc.so.6"]
+    top = (0x7f << 40) | rng.randrange(0x0100000, 0xfffffff) << 12
+    blocks = []                                               # (start, [(len, perm, off, path, ino)]) high -> low
+    ld = real("/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")
+    ldi = ino(ld)
+    cur = top
+    lsegs, o = [], 0
+    for ln, perm in _LD_SEGS:
+        lsegs.append((ln, perm, o, ld, ldi))
+        o += ln
+    cur -= sum(x[0] for x in lsegs)
+    blocks.append((cur, lsegs))
+    cur -= 0x2000
+    blocks.append((cur, [(0x2000, "rw-p", 0, "", 0)]))        # rtld scratch
+    # setlocale(LC_ALL, "") with LANG=C.UTF-8: one mapping per category file of /usr/lib/locale/C.utf8 (python
+    # only sets LC_CTYPE); the small ones land in the gap under ld.so, LC_CTYPE below the libraries
+    loc = []
+    if base not in _NO_LOCALE:
+        cats = ("LC_CTYPE",) if base.startswith("python") else (
+            "LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY", "LC_MESSAGES/SYS_LC_MESSAGES",
+            "LC_PAPER", "LC_NAME", "LC_ADDRESS", "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION")
+        for c in cats:
+            lp = "/usr/lib/locale/C.utf8/" + c
+            if fs is not None and not fs.exists(lp):
+                continue
+            loc.append((_pg(fsize(lp, 0x1000)), lp, ino(lp)))
+    for ln, lp, li in reversed(loc[1:]):
+        cur -= ln
+        blocks.append((cur, [(ln, "r--p", 0, lp, li)]))
+    try:
+        from cowrie.commands.r8cmds import _lib_size
+    except Exception:
+        def _lib_size(x):
+            return 0x40000
+    for lib in libs:                                          # top-down mmap: the first-loaded library sits highest
+        path = real("/usr/lib/x86_64-linux-gnu/" + lib)
+        li = ino(path)
+        if lib == "libc.so.6":
+            ls = _LIBC_SEGS
+        else:
+            ls = _elf_segs(_lib_size(lib), random.Random(lib))
+        seg, o = [], 0
+        for ln, perm in ls:
+            seg.append((ln, perm, o, path, li))
+            o += ln
+        if lib == "libc.so.6":
+            seg.append((0xd000, "rw-p", 0, "", 0))
+        cur -= sum(x[0] for x in seg)
+        blocks.append((cur, seg))
+    anon = 0x3000 if not base.startswith("python") else 0x9000
+    cur -= anon
+    blocks.append((cur, [(anon, "rw-p", 0, "", 0)]))
+    if loc:
+        ln, lp, li = loc[0]
+        cur -= ln + (rng.randrange(0, 0x8) << 12)
+        blocks.append((cur, [(ln, "r--p", 0, lp, li)]))
+    if base.startswith("python"):
+        cur -= 0x100000
+        blocks.append((cur, [(0x100000, "rw-p", 0, "", 0)]))
+    for start, seg in sorted(blocks, key=lambda b: b[0]):
+        a = start
+        for ln, perm, o, path, inode in seg:
+            add(a, ln, perm, o, path, inode)
+            a += ln
+    stack = (0x7ffc << 32) + (rng.randrange(0, 0x3ffd0) << 12)
+    add(stack, 0x21000, "rw-p", 0, "[stack]", 0)
+    vv = stack + 0x21000 + (rng.randrange(0x100, 0x3000) << 12)
+    add(vv, 0x4000, "r--p", 0, "[vvar]", 0)
+    add(vv + 0x4000, 0x2000, "r-xp", 0, "[vdso]", 0)
+    out.append("ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0".ljust(73) + "[vsyscall]")
+    return "\n".join(out) + "\n"
+
+
+def _smaps(pr, fs=None) -> str:
     out = []
     r = random.Random(pr.pid * 3)
-    for line in _maps(pr).splitlines():
+    for line in _maps_v2(pr, fs).splitlines():
         a, b = (int(x, 16) for x in line.split()[0].split("-"))
         size = (b - a) // 1024
         rss = min(size, r.choice((0, 4, 8, 12, 64, size)))
@@ -852,6 +1032,8 @@ def _x_contents(self, p, pieces):
             return _sx().repo_content(p, pieces[4], pieces[5:])
         return None
     if pieces[0] == "var":
+        if len(pieces) > 2 and pieces[1] == "run":  # round 11: /var/run -> /run (utmpdump/cat read the same utmp)
+            return _x_run_contents(self, p, ["run"] + pieces[2:])
         if pieces[1:3] == ["log", "borg"] and len(pieces) == 4 and pieces[3] in BORG_LOGS:
             return _sx().borg_log(p, pieces[3], _time.time())[0]
         return None
@@ -894,9 +1076,9 @@ def _x_pidfile(self, p, pr, rest):
         return None
     name = rest[0]
     if name == "maps":
-        return _maps(pr).encode()
+        return _maps_v2(pr, getattr(self, "fs", None)).encode()
     if name in ("smaps",):
-        return _smaps(pr).encode()
+        return _smaps(pr, getattr(self, "fs", None)).encode()
     if name == "smaps_rollup":
         size, rss, anon, data, exe = self._mem(pr)
         return (f"55d0c3a1b000-ffffffffff601000 ---p 00000000 00:00 0                          [rollup]\n"
@@ -945,6 +1127,18 @@ import threading as _thr
 _SESS: dict = {}
 _SLOCK = _thr.RLock()
 _SEQ = [0]
+_PTS_LOG: dict = {}  # cowrie session id -> "pts/N" it had (so wtmp/last keep the tty w showed while it was live)
+
+
+def pts_log(sid):
+    return _PTS_LOG.get(str(sid or ""))
+
+
+_LOGIN_T: dict = {}  # cowrie session id -> registry login time (= utmp ut_tv, w LOGIN@)
+
+
+def login_t(sid):
+    return _LOGIN_T.get(str(sid or ""))
 
 
 def _alive(p) -> bool:
@@ -994,10 +1188,25 @@ def register(p) -> dict:
                 pts += 1
         u = getattr(p, "user", None)
         _SEQ[0] += 1
+        try:
+            sid = str(p.getProtoTransport().transportId)
+        except Exception:
+            sid = ""
         s = dict(ref=weakref.ref(p), user=str(getattr(u, "username", "") or "root"), uid=int(getattr(u, "uid", 0) or 0),
                  ip=str(getattr(p, "realClientIP", "") or ""), port=int(getattr(p, "realClientPort", 0) or 0),
-                 t=float(getattr(p, "logintime", 0) or _time.time()), pts=pts, seq=_SEQ[0])
+                 t=float(getattr(p, "logintime", 0) or _time.time()), pts=pts, seq=_SEQ[0], sid=sid)
         _SESS[id(p)] = s
+        if sid and pts is not None:
+            _PTS_LOG[sid] = f"pts/{pts}"
+            _LOGIN_T[sid] = s["t"]
+            if len(_PTS_LOG) > 6000:
+                for k in list(_PTS_LOG)[:2000]:
+                    del _PTS_LOG[k]
+                    _LOGIN_T.pop(k, None)
+        try:  # round 11: idle time = the last input this session really got (w IDLE)
+            p.__dict__.setdefault("hh_last_input", float(s["t"]))
+        except Exception:
+            pass
         _fix_klog()
         return s
 
@@ -1029,16 +1238,35 @@ def client_ip(s) -> str:
     return str(getattr(p, "clientIP", "") or s["ip"]) if p is not None else s["ip"]
 
 
-_ADMIN_SRC = ("10.9.0.6", "10.0.3.14", "10.8.0.10")  # = the VPN / admin hosts the logs already show
+# round 11 (audit-8 s.7): every other visitor comes in through the VCN bastion (same subnet 10.0.3.0/24, /etc/hosts
+# "bastion-01"), the admin host the history already shows. The old stand-ins rotated over 10.9.0.6/10.0.3.14/10.8.0.10
+# and 10.8.0.x is the WireGuard range while wg0 is down (no route).
+BASTION = "10.0.3.14"
+_ADMIN_SRC = (BASTION,)
+
+
+def _foreign(s, viewer) -> bool:
+    mine = str(getattr(viewer, "realClientIP", "") or getattr(viewer, "clientIP", "") or "")
+    return not (s["ref"]() is viewer or (mine and mine == s["ip"]))
 
 
 def shown_ip(s, viewer) -> str:
     """FROM of another live login as `viewer` sees it: the real address only when both come from the same client;
-    a different visitor shows up as an admin on the VPN (never leak one visitor's - or the owner's - IP to another)."""
-    mine = str(getattr(viewer, "realClientIP", "") or getattr(viewer, "clientIP", "") or "")
-    if s["ref"]() is viewer or (mine and mine == s["ip"]):
-        return client_ip(s)
-    return _ADMIN_SRC[int(hashlib.md5(f"{s['ip']}:{s['seq']}".encode()).hexdigest(), 16) % len(_ADMIN_SRC)]
+    a different visitor shows up as an admin on the bastion (never leak one visitor's - or the owner's - IP)."""
+    return BASTION if _foreign(s, viewer) else client_ip(s)
+
+
+def visible(s, viewer) -> bool:
+    """Is that login on this box as `viewer` sees it? Its own client's logins always; another visitor's only with a
+    pty (an interactive admin login via the bastion; their exec channels get no journal/wtmp story)."""
+    return (not _foreign(s, viewer)) or s["pts"] is not None
+
+
+def shown_port(s, viewer) -> int:
+    """The client port of that login as `viewer` sees it (= ss, journal 'Accepted password ... port N')."""
+    if not _foreign(s, viewer):
+        return int(s.get("port") or 0) or 40000 + s["seq"] % 25000
+    return 32768 + int(hashlib.md5(("bastion-port:" + str(s.get("sid") or s["seq"])).encode()).hexdigest()[:8], 16) % 28200
 
 
 def user_manager_pid(p, uid: int, lp: int) -> int:
@@ -1051,14 +1279,22 @@ def user_manager_pid(p, uid: int, lp: int) -> int:
 
 
 def last_input(p) -> float:
-    """When the session last got a keystroke (Twisted's TimeoutMixin is reset on every character)."""
-    try:
-        dc = p._TimeoutMixin__timeoutCall
-        if dc is not None and dc.active():
-            return dc.getTime() - float(p.timeOut)
-    except Exception:
-        pass
-    return float(getattr(p, "logintime", 0) or _time.time())
+    """When the session last got input. Round 11 (audit-8 s.7: a 2-minute-old telnet login showed 1:37h idle): the
+    protocol's dataReceived hook (hh_last_input, set in attach) is the truth; Twisted's TimeoutMixin (reset on every
+    character of an SSH pty) only as a fallback. Never before the login, never in the future."""
+    now = _time.time()
+    lt = float(getattr(p, "logintime", 0) or now)
+    v = p.__dict__.get("hh_last_input")
+    if v is None:
+        try:
+            dc = p._TimeoutMixin__timeoutCall
+            if dc is not None and dc.active():
+                v = dc.getTime() - float(p.timeOut)
+        except Exception:
+            v = None
+    if v is None:
+        v = lt
+    return min(max(float(v), lt), now)
 
 
 def _owner_shells(p) -> list:
@@ -1261,7 +1497,7 @@ def other_procs(p, now=None) -> list:
     seen_um = set()
     for s in sessions():
         q = s["ref"]()
-        if q is None or q is p:
+        if q is None or q is p or not visible(s, p):
             continue
         lp = int(getattr(q, "login_pid", 0) or 0)
         if not lp:
@@ -1337,6 +1573,162 @@ def _x_r10(self, p, out, add):
             sid=r["sid"] or r["pid"], tty=r["tty"] != "?", fds=r.get("fds") or [], vsz=r["vsz"], rss=r["rss"],
             cwd=r.get("cwd") or "/", sessionid=4294967295 if r["uid"] == 0 and r["args"].startswith("sshd:") else
             _sx_session(p))
+
+
+def _static_row(p, pid):
+    try:
+        for row in list(getattr(p.user.server, "process", None) or []):
+            if int(row["PID"]) == pid:
+                return row
+    except Exception:
+        pass
+    return None
+
+
+def _static_pid_node(self, p, pieces, follow):
+    """round 11: the persona's static /proc/<pid> of a processes.json daemon, with one task/<tid> per thread."""
+    pid = int(pieces[1])
+    orig = kw_orig(p, pid)
+    if orig == pid and pid in _kw_gone(p):
+        return None                                   # a recycled kworker: its old pid is gone
+    n = nlwp(p, pid)
+    if orig != pid:
+        raw = self._raw(["proc", str(orig)])
+        if raw is None:
+            return MISS
+        node = list(raw)
+        node[A_NAME] = str(pid)
+        node[6] = _kw_start(self, p, pid)
+        return self._walk(node, pieces[2:], follow) if len(pieces) > 2 else node
+    if n <= 1 or len(pieces) < 3 or pieces[2] != "task":
+        return MISS
+    base = self._raw(["proc", str(pid)])
+    if base is None:
+        return MISS
+    files = [x for x in base[A_CONTENTS] if x[A_NAME] != "task"]
+    t = base[6]
+    task = _node("task", T_DIR, base[2], base[3], 0o40555, t,
+                 [_node(str(x), T_DIR, base[2], base[3], 0o40555, t, files) for x in [pid] + _extra_tids(p, pid)])
+    if len(pieces) == 3:
+        return task
+    return self._walk(task, pieces[3:], follow)
+
+
+def _static_pid_file(self, p, pid, rest):
+    """round 11: status (Threads:), stat (was empty) and maps (root only, was empty) of a processes.json daemon."""
+    if rest[:2] == ["task", str(pid)] or (len(rest) > 2 and rest[0] == "task" and rest[1] in
+                                         [str(x) for x in _extra_tids(p, pid)]):
+        rest = rest[2:]
+    if len(rest) != 1 or rest[0] not in ("status", "stat", "maps", "comm"):
+        return None
+    row = _static_row(p, pid)
+    if row is None:
+        return None
+    orig = int(row.get("_orig", pid))
+    args = str(row.get("COMMAND", ""))
+    kthread = args.startswith("[")
+    stat_s = str(row.get("STAT", "S"))
+    comm = (row.get("COMM") or args.strip("[]").split(" ")[0].split("/")[-1])[:15]
+    n = nlwp(p, pid)
+    if rest[0] == "comm":
+        return (comm + "\n").encode() if orig != pid else None
+    if rest[0] == "status":
+        try:
+            raw = self._raw(["proc", str(orig), "status"])
+            real = raw[9] if raw is not None and len(raw) > 9 else None
+            if real:
+                with open(real, "rb") as fh:
+                    txt = fh.read().decode("utf-8", "replace")
+            else:
+                txt = raw[7].decode("utf-8", "replace") if raw is not None and isinstance(raw[7], bytes) else ""
+        except Exception:
+            txt = ""
+        if not txt:
+            return None
+        txt = re.sub(r"^Threads:\t\d+$", f"Threads:\t{n}", txt, flags=re.M)
+        if orig != pid:
+            txt = re.sub(r"^(Tgid|Pid):\t\d+$", lambda m: f"{m.group(1)}:\t{pid}", txt, flags=re.M)
+            txt = re.sub(r"^Name:\t.*$", lambda m: f"Name:\t{comm}", txt, count=1, flags=re.M)
+        return txt.encode()
+    if rest[0] == "maps":
+        if kthread:
+            return b""
+        try:
+            uid = int(dict(getattr(p.cmdstack[-1], "user", None) or getattr(p.cmdstack[0], "user", None) or {})
+                      .get("uid", 0) or 0)
+        except Exception:
+            uid = 0
+        if uid != 0:
+            return b""
+        exe = args.split(" ")[0]
+        if not exe.startswith("/"):
+            exe = self._exe(exe)
+        elif exe.startswith(("/bin/", "/sbin/")):
+            exe = "/usr" + exe
+        return _maps_v2(SimpleNamespace(pid=pid, exe=exe), self.fs).encode()
+    # stat: the 52 fields of proc_pid_stat(5) from the same row ps shows
+    boot = self.boot(p)
+    try:
+        from cowrie.commands.fmtcmds import _pid_start, _parse_cpu_time
+        st = _pid_start(SimpleNamespace(protocol=p), boot, pid, _time.time())
+        cpu = float(_parse_cpu_time(row.get("TIME")))
+    except Exception:
+        st, cpu = boot + min(pid, 900) * 0.05, 0.0
+    ppid = 0 if pid in (1, 2) else (2 if kthread else 1)
+    ni = -20 if "<" in stat_s else (19 if "N" in stat_s else 0)
+    rnd = random.Random(pid * 17)
+    ut = int(cpu * 100 * rnd.uniform(0.55, 0.8))
+    stt = int(cpu * 100) - ut
+    flags = 0x208040 if kthread else (0x400100 if pid != 1 else 0x4100)
+    vsz = int(row.get("VSZ") or 0) * 1024
+    rss = int(row.get("RSS") or 0) // 4
+    start_ticks = max(0, int((st - boot) * 100))
+    f = [pid, f"({comm})", stat_s[0], ppid, 0 if kthread else pid, 0 if kthread else pid, 0, -1, flags,
+         rnd.randrange(100, 90000) if not kthread else 0, 0, rnd.randrange(0, 400) if not kthread else 0, 0, ut, stt,
+         0, 0, 20 + ni, ni, n, 0, start_ticks, vsz, rss, 18446744073709551615, 0 if kthread else 1, 0 if kthread else 1,
+         0, 0, 0, 0, 0, 2147483647 if kthread else 0, 0 if kthread else 4096 + rnd.randrange(0, 80000), 1, 0, 0,
+         17, rnd.randrange(0, 2), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 if kthread else 0, 0]
+    return (" ".join(str(x) for x in f[:52]) + "\n").encode()
+
+
+def _nlwp_map(p, now=None) -> dict:
+    """round 11: pid -> thread count, the same rule nr_threads() (= /proc/loadavg) counts by: an 'l' daemon of
+    processes.json has 2 threads, a running multi-threaded backup job 7. Shared by status Threads:, stat field 20,
+    /proc/<pid>/task and ps NLWP."""
+    now = _time.time() if now is None else now
+    c = getattr(p, "_hh_nlwp", None)
+    if c is not None and now - c[0] < 2.0:
+        return c[1]
+    m = {}
+    try:
+        for row in list(getattr(p.user.server, "process", None) or []):
+            if "l" in str(row.get("STAT", "")):
+                m[int(row["PID"])] = 2
+    except Exception:
+        pass
+    try:
+        for j in _sx().running_jobs(p, now):
+            if str(j.get("stat", "")).endswith("l"):
+                m[int(j["pid"])] = 7
+    except Exception:
+        pass
+    try:
+        p._hh_nlwp = (now, m)
+    except Exception:
+        pass
+    return m
+
+
+def nlwp(p, pid) -> int:
+    try:
+        return int(_nlwp_map(p).get(int(pid), 1))
+    except Exception:
+        return 1
+
+
+def _extra_tids(p, pid) -> list:
+    n = nlwp(p, pid) if p is not None else 1
+    return [pid + 1 + i for i in range(n - 1)]
 
 
 def nr_threads(p, now=None) -> int:
@@ -1536,8 +1928,28 @@ def _run_entries(self, p):
             _node("sudo", T_DIR, 0, 0, 0o40711, b + 4000, [_node("ts", T_DIR, 0, 0, 0o40700, b + 4000)]),
             _node("systemd", T_DIR, 0, 0, 0o40755, b + 0.9), _node("tmpfiles.d", T_DIR, 0, 0, 0o40755, b + 1.1),
             _node("udev", T_DIR, 0, 0, 0o40755, b + 1.3), _node("user", T_DIR, 0, 0, 0o40755, b + 1.5, self._run_users(p)),
-            _node("utmp", T_FILE, 0, 43, 0o100664, _time.time(), None, None, 384 * (2 + len(sessions())))]
+            _node("utmp", T_FILE, 0, 43, 0o100664, utmp_mtime(p), None, None, len(utmp_bytes(p)))]
     return ents
+
+
+def utmp_bytes(p) -> bytes:
+    """/run/utmp: BOOT_TIME + RUN_LVL (= wtmp's), then one USER_PROCESS per live pty login (pts order) as `p` sees it."""
+    krel = CowrieConfig.get("shell", "kernel_version", fallback=KERNEL_FALLBACK[0])
+    b = float(p.boot_time())
+    recs = [_ut(2, 0, "~", "~~", "reboot", krel, b), _ut(1, 53, "~", "~~", "runlevel", krel, b + 11.2)]
+    for s in sorted([x for x in sessions() if x["pts"] is not None], key=lambda x: x["pts"]):
+        q = s["ref"]()
+        if q is None:
+            continue
+        line = f"pts/{s['pts']}"
+        ip = shown_ip(s, p)
+        recs.append(_ut(7, int(getattr(q, "login_pid", 0) or 0), line, line[-4:], s["user"], ip, s["t"], ip))
+    return b"".join(recs)
+
+
+def utmp_mtime(p) -> float:
+    ts = [float(s["t"]) for s in sessions() if s["pts"] is not None]
+    return max(ts) if ts else float(p.boot_time()) + 11.2
 
 
 def _run_users(self, p):
@@ -1592,11 +2004,164 @@ def _x_run_contents(self, p, pieces):
     if pieces in (["run", "agetty.reload"], ["run", "mount", "utab"]):
         return b""
     if pieces == ["run", "utmp"]:
-        return bytes(384 * (2 + len(sessions())))
+        return utmp_bytes(p)
     return None
 
 
 ProcDyn._run_users = _run_users
+
+
+# ---------------------------------------------------------------- round 11: kernel workers come and go
+# Blind audit 8 (s.12): after 36 days of uptime no kworker was newer than Nov 10. Linux destroys a pool's idle workers
+# after 5 minutes and forks new ones when work queues up, so a box's kworker/N:M rows keep getting fresh PIDs. Every
+# CowrieServer.process read (ps, top, /proc, loadavg) now sees the same recycled set: five of the per-CPU / unbound
+# workers get a new generation every 20 min - 4 h (own seeded period each), with the PID the box's pid counter had at
+# that moment (sysextra history) and a new workqueue suffix; the boot-time highpri/kblockd workers stay.
+_KW_RE = re.compile(r"^\[kworker/(?:[01]:\d|u4:\d)(?:-[^\]]*)?\]$")
+_KW_KEEP = (4410, 9873)
+_KW_SUFFIX = ("events", "events", "mm_percpu_wq", "events_unbound", "events_power_efficient", "cgroup_destroy",
+              "flush-8:0", "ext4-rsv-conversion", "events_freezable", "", "writeback", "kblockd", "rcu_gp")
+_KW_CACHE = {}
+
+
+def _kw_hist():
+    try:
+        for s in sessions():
+            q = s["ref"]()
+            if q is not None:
+                return _sx().visit(q).H
+    except Exception:
+        pass
+    return None
+
+
+def kworker_rows(rows, now=None):
+    """rows of processes.json -> the same rows with the recycled kworkers (copies; '_orig' = the static pid)."""
+    if not rows:
+        return rows
+    now = _time.time() if now is None else now
+    key = (id(rows), int(now // 5))
+    c = _KW_CACHE.get("v")
+    if c is not None and c[0] == key:
+        return c[1]
+    H = _kw_hist()
+    if H is None:
+        return rows
+    out = []
+    host = "box"
+    try:
+        from cowrie.core.config import CowrieConfig as _CC
+        host = _CC.get("honeypot", "hostname", fallback="box")
+    except Exception:
+        pass
+    used = {int(r["PID"]) for r in rows}
+    for r in rows:
+        pid = int(r["PID"])
+        cmd = str(r.get("COMMAND", ""))
+        if pid in _KW_KEEP or not _KW_RE.match(cmd):
+            out.append(r)
+            continue
+        rng = random.Random(f"{host}:kw:{pid}")
+        period = rng.uniform(1200, 14400)
+        phase = rng.uniform(0, period)
+        gen = int((now + phase) // period)
+        t0 = gen * period - phase + random.Random(f"{host}:kw:{pid}:{gen}").uniform(0, min(240.0, period * 0.1))
+        if t0 > now:
+            t0 -= period
+        try:  # the pid the counter had at t0, by the same pid -> time map ps's lstart uses
+            lo, hi = pid + 1, 4194304
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if H.pid_time(mid) < t0:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            npid = lo
+        except Exception:
+            out.append(r)
+            continue
+        if npid <= pid or npid in used:
+            out.append(r)
+            continue
+        used.add(npid)
+        g = random.Random(f"{host}:kw:{pid}:{gen}:n")
+        base = cmd[1:-1].split("-", 1)[0]
+        suf = g.choice(_KW_SUFFIX)
+        d = dict(r)
+        d["PID"] = npid
+        d["COMMAND"] = f"[{base}-{suf}]" if suf else f"[{base}]"
+        d["COMM"] = (base + ("-" + suf if suf else ""))[:15]
+        d["TIME"] = "0:00"
+        d["_orig"] = pid
+        out.append(d)
+    out.sort(key=lambda x: int(x["PID"]))
+    _KW_CACHE["v"] = (key, out)
+    return out
+
+
+def _kw_gone(p):
+    try:
+        return {int(r["_orig"]) for r in list(getattr(p.user.server, "process", None) or []) if "_orig" in r}
+    except Exception:
+        return set()
+
+
+def _kw_start(self, p, pid):
+    try:
+        from cowrie.commands.fmtcmds import _pid_start
+        return _pid_start(SimpleNamespace(protocol=p), self.boot(p), pid, _time.time())
+    except Exception:
+        return _time.time()
+
+
+def _kw_dirs(self, p, base):
+    """(renamed copies of the recycled kworkers' /proc dirs, names of their old static dirs)"""
+    add, drop = [], []
+    try:
+        for r in list(getattr(p.user.server, "process", None) or []):
+            if "_orig" not in r:
+                continue
+            raw = next((x for x in base[A_CONTENTS] if x[A_NAME] == str(r["_orig"])), None)
+            if raw is None:
+                continue
+            node = list(raw)
+            node[A_NAME] = str(r["PID"])
+            node[6] = _kw_start(self, p, int(r["PID"]))
+            add.append(node)
+            drop.append(str(r["_orig"]))
+    except Exception:
+        return [], []
+    return add, drop
+
+
+def kw_orig(p, pid):
+    """static (pickle) pid behind a possibly recycled kworker pid."""
+    try:
+        for r in list(getattr(p.user.server, "process", None) or []):
+            if int(r["PID"]) == pid:
+                return int(r.get("_orig", pid))
+    except Exception:
+        pass
+    return pid
+
+
+try:
+    from cowrie.shell.server import CowrieServer as _CS
+
+    if not isinstance(_CS.__dict__.get("process"), property):
+        def _get_proc(self):
+            rows = self.__dict__.get("_hh_process", self.__dict__.get("process"))
+            try:
+                return kworker_rows(rows)
+            except Exception:
+                return rows
+
+        def _set_proc(self, v):
+            self.__dict__["_hh_process"] = v
+
+        _CS.process = property(_get_proc, _set_proc)
+except Exception:
+    pass
 
 
 R10_FILES = {"stat": proc_stat, "uptime": proc_uptime, "loadavg": proc_loadavg, "cpuinfo": proc_cpuinfo}

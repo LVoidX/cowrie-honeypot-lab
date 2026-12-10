@@ -259,11 +259,18 @@ def _log_birth(fsobj, path: str, node, mt: float):
         if res is None and fsobj is not None and int(node[F.A_SIZE] or 0) > 0:
             data = b""
             try:
-                data = fsobj.file_contents(path)[:200]
+                data = fsobj.file_contents(path)[:400]
             except Exception:
                 data = b""
             if data[:2] == b"\x1f\x8b":
                 data = b""
+            if name in ("wtmp", "btmp", "btmp.1", "utmp", "lastlog") and len(data) >= 348 and data[0] in (1, 2, 5, 6, 7, 8):
+                # round 11 (audit-8 s.8): a utmp-format log was created right before its first record (wtmp: the
+                # reboot record of the first boot = "wtmp begins"); it was falling through to mtime = "born today"
+                t0 = int.from_bytes(data[340:344], "little")
+                if 0 < t0 <= mt:
+                    res = t0 - 0.21 - (_h("first:" + path) % 900) / 1000.0
+                    data = b""
             year = time.gmtime(mt).tm_year
             for rx, kind in _TS_RX:
                 m = rx.match(data)

@@ -42,6 +42,15 @@ parent re sort strict utf8 vars warnings warnings::register DynaLoader Data::Dum
 Time::HiRes Term::ANSIColor Unicode::Normalize""".split())
 
 
+
+def _hh_rdev(path, node):
+    """round 11: st_rdev of a device node (makedev of the same numbers ls -l / stat %t:%T show), else 0."""
+    try:
+        from cowrie.commands.devices import rdev_num
+        return rdev_num(path, node)
+    except Exception:
+        return 0
+
 class HostOSError(Exception):
     def __init__(self, errno, path=None):
         super().__init__(errno)
@@ -115,13 +124,17 @@ class Host:
                 box["e"] = f.value
                 ev.set()
             d.addCallbacks(ok, bad)
+        t0 = time.time()
         reactor.callFromThread(run)
-        while not ev.wait(0.25):
-            if self.dead:
-                raise self.abort()
-            if interruptible and self.interrupted:
-                self.interrupted = False
-                raise PE.Interrupt()
+        try:
+            while not ev.wait(0.25):
+                if self.dead:
+                    raise self.abort()
+                if interruptible and self.interrupted:
+                    self.interrupted = False
+                    raise PE.Interrupt()
+        finally:  # round 11: waiting (stdin, subprocesses, sockets) is real time on the script's clocks; a quick fs hop is not
+            self.hh_waited += max(0.0, time.time() - t0 - 0.002)
         if "e" in box:
             raise box["e"]
         return box.get("v")
@@ -129,8 +142,17 @@ class Host:
     def abort(self):
         return PE.Abort() if self.lang == "py" else PL.Abort()
 
+    hh_waited = 0.0
+
     def sleep(self, s):
         end = time.time() + max(float(s), 0.0)
+        t0 = time.time()
+        try:
+            self._sleep_until(end)
+        finally:
+            self.hh_waited += time.time() - t0
+
+    def _sleep_until(self, end):
         while True:
             if self.dead:
                 raise self.abort()
@@ -490,7 +512,7 @@ class Host:
             T = fsview.times(rfs, cp, n)
             return {"mode": mode, "ino": fsview.ino(rfs, ap, follow), "nlink": fsview.nlink(n), "uid": n[F.A_UID],
                     "gid": n[F.A_GID], "size": fsview.size(n), "dev": ((ma & 0xfff) << 8) | (mi & 0xff),
-                    "rdev": 0, "blocks": fsview.blocks(n), "a": T["a"], "m": T["m"], "c": T["c"]}
+                    "rdev": _hh_rdev(cp, n), "blocks": fsview.blocks(n), "a": T["a"], "m": T["m"], "c": T["c"]}
         except Exception:
             t = float(n[F.A_CTIME] or time.time())
             ts = (int(t), 0)
@@ -498,6 +520,8 @@ class Host:
                     "nlink": 2 if n[F.A_TYPE] == F.T_DIR else 1, "uid": n[F.A_UID], "gid": n[F.A_GID],
                     "size": n[F.A_SIZE] or 0, "dev": 0x801, "rdev": 0, "blocks": -(-(n[F.A_SIZE] or 0) // 4096) * 8,
                     "a": ts, "m": ts, "c": ts}
+
+    # (round 11: st_rdev = makedev(major, minor) of a device node, from devices.rdev, like ls/stat)
 
     def _mkstat(self, d):
         """A CPython 3.11 os.stat_result: 10 tuple items (int times), float/ns times + blocks as attributes."""

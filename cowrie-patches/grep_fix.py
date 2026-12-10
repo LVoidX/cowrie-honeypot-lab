@@ -860,6 +860,15 @@ class Command_grep(HoneyPotCommand):
         lines = data.split(eol) if data else []
         if data.endswith(eol):
             lines.pop()
+        # round 11 (audit-8 s.9): the regex budget (ReDoS guard) was 1 s per command however much input there is, so
+        # `journalctl | grep 'a|b|c'` (60k lines, ~25 us/line) ran out part way and silently stopped matching: the same
+        # command found the lines once and nothing the next time. Now each file/stdin gets ~50 us per line on top while
+        # the budget is not used up (a runaway pattern still drains it), at most 6 s extra per command.
+        b = self.budget
+        if b.remaining > 0:
+            add = min(len(lines) * 5e-5, max(0.0, 6.0 - getattr(self, "_hh_topup", 0.0)))
+            self._hh_topup = getattr(self, "_hh_topup", 0.0) + add
+            b.remaining += add
         for raw in lines:
             if not st.feed(raw):
                 break

@@ -1249,7 +1249,8 @@ def _build_procs(cmd: HoneyPotCommand, self_args: str) -> tuple[list, dict]:
         d = _proc(pid=pid, ppid=ppid, user=user, uid=uid, stat=stat_s, vsz=int(p.get("VSZ") or 0), rss=int(p.get("RSS") or 0),
                   tty=tty, time=_parse_cpu_time(p.get("TIME")), start=_pid_start(cmd, boot, pid, now), args=args,
                   comm=str(p.get("COMM") or ""), cpu=float(p.get("CPU") or 0), mem=float(p.get("MEM") or 0),
-                  pgid=0 if kthread else pid, sid=0 if kthread else pid, ni=ni, tpgid=(pid if tty != "?" else -1))
+                  pgid=0 if kthread else pid, sid=0 if kthread else pid, ni=ni, tpgid=(pid if tty != "?" else -1),
+                  nlwp=2 if "l" in stat_s else 1)  # round 11: = /proc/<pid>/status Threads and /proc/loadavg
         if kthread and not d["comm"]:
             d["comm"] = args.strip("[]")[:15]
         elif kthread:
@@ -1380,7 +1381,7 @@ _PS_COLS: dict = {
     "psr": ("PSR", 3, "R", lambda p, c: str(p["pid"] % 2)),
     "wchan": ("WCHAN", 6, "L", lambda p, c: "-" if p["stat"].startswith("R") else "do_wai" if p["stat"][0] == "S" else "-"),
     "addr": ("ADDR", 4, "R", lambda p, c: "-"),
-    "nlwp": ("NLWP", 4, "R", lambda p, c: "1"),
+    "nlwp": ("NLWP", 4, "R", lambda p, c: str(p.get("nlwp", 1) or 1)),
 }
 _PS_ALIAS = {
     "pcpu": "%cpu", "cp": "%cpu", "cpu": "%cpu", "pmem": "%mem", "mem": "%mem", "vsize": "vsz", "rsz": "rss", "tt": "tty",
@@ -2011,6 +2012,64 @@ def _dur_str(sec: float) -> str:
     return f"({h:02d}:{m:02d})"
 
 
+# ------------------------------------------------------------------- round 11 (audit-8 s.8): utmp files (last -f, utmpdump)
+_UT_FMT = "<hhi32s4s32s256shhiii16s20s"  # glibc struct utmp, x86_64: 384 bytes
+
+
+def _ut_can_read(cmd, node) -> bool:
+    uid = int(cmd.user.get("uid", 0))
+    if uid == 0:
+        return True
+    m = node[fs.A_MODE]
+    if node[fs.A_UID] == uid:
+        sh = 6
+    else:
+        try:
+            gids = {int(g) for g in cmd.fs._user_gids(cmd.user)}
+        except Exception:
+            gids = {int(cmd.user.get("gid", -1))}
+        sh = 3 if node[fs.A_GID] in gids else 0
+    return bool((m >> sh) & 4)
+
+
+def _ut_parse(data: bytes) -> list:
+    import struct as _st
+    out = []
+    n = len(data) // 384
+    for k in range(min(n, 20000)):
+        f = _st.unpack_from(_UT_FMT, data, k * 384)
+        z = lambda b: b.split(b"\0", 1)[0].decode("utf-8", "replace")
+        # f: type, (pad), pid, line, id, user, host, e_termination, e_exit, session, tv_sec, tv_usec, addr_v6, unused
+        out.append(dict(type=f[0], pid=f[2], line=z(f[3]), id=f[4].rstrip(b"\0").decode("latin-1"), user=z(f[5]),
+                        host=z(f[6]), term=f[7], exit=f[8], session=f[9], sec=f[10], usec=f[11], addr=f[12]))
+    return out
+
+
+def _ut_recs(ut: list, lastb: bool, extra: bool):
+    """last.c's walk (newest first) over decoded records -> (recs, begins)."""
+    recs, dead, boot_after = [], {}, None
+    for r in reversed(ut):
+        t = r["sec"] + r["usec"] / 1e6
+        if lastb:
+            if r["type"] in (6, 7):
+                recs.append((t, t, r["user"], r["line"], r["host"], "fail"))
+            continue
+        if r["type"] == 2:
+            recs.append((t, boot_after, "reboot", "system boot", r["host"], "reboot"))
+            boot_after, dead = t, {}
+        elif r["type"] == 1 and extra:
+            recs.append((t, boot_after, "runlevel", "(to lvl 5)", r["host"], "runlevel"))
+        elif r["type"] == 8:
+            dead[r["line"]] = t
+        elif r["type"] == 7:
+            en = dead.pop(r["line"], None)
+            if en is None and boot_after is not None:
+                en = "gone"
+            recs.append((t, en, r["user"], r["line"], r["host"], "login"))
+    begins = (ut[0]["sec"] + ut[0]["usec"] / 1e6) if ut else time.time()
+    return recs, begins
+
+
 class Command_last(HoneyPotCommand):
     """util-linux 2.38 last (lastb for the btmp variant)."""
 
@@ -2018,11 +2077,7 @@ class Command_last(HoneyPotCommand):
     logfile = "wtmp"
 
     def call(self) -> None:
-        if self.prog == "lastb":
-            if int(self.user.get("uid", 0)) != 0:
-                self.errorWrite("lastb: cannot open /var/log/btmp: Permission denied\n")
-                self.exit_code = 1
-                return
+        fpath = None
         limit = None
         full = False
         nohost = False
@@ -2067,6 +2122,9 @@ class Command_last(HoneyPotCommand):
                             since = ts
                         else:
                             until = ts
+                    elif k == "file":
+                        fpath = v if eq else args[i]
+                        i += 0 if eq else 1
                     elif k in ("ip", "dns", "present", "time-format"):
                         if k == "time-format" and not eq:
                             i += 1
@@ -2091,9 +2149,7 @@ class Command_last(HoneyPotCommand):
                             if c == "n":
                                 limit = int(v)
                             elif c == "f":
-                                self.errorWrite(f"{self.prog}: cannot open {v}: No such file or directory\n")
-                                self.exit_code = 1
-                                return
+                                fpath = v
                             elif c == "s":
                                 since = self._parse_time(v)
                             elif c == "t":
@@ -2125,6 +2181,40 @@ class Command_last(HoneyPotCommand):
             self.exit_code = 1
             return
 
+        # round 11 (audit-8 s.8): -f FILE reads that file (it used to fail with ENOENT for every name, even
+        # /var/log/wtmp). The system files give the same listing as the default; any other utmp-format file is decoded.
+        src, label, generic = self.logfile, self.logfile, None
+        shown = fpath if fpath is not None else f"/var/log/{self.logfile}"
+        if fpath is not None:
+            rp = self.fs.resolve_path(fpath, self.cwd)
+            rp = _real_path(rp, self.fs, follow=True)  # /var/run -> /run
+            node = self.fs.getfile(rp) if self.fs.exists(rp) else None
+            if node is None:
+                self.errorWrite(f"{self.prog}: cannot open {fpath}: No such file or directory\n")
+                self.exit_code = 1
+                return
+            label = posixpath.basename(rp.rstrip("/")) or rp
+            if rp == "/var/log/wtmp":
+                src = "wtmp"
+            elif rp == "/var/log/btmp":
+                src = "btmp"
+            else:
+                src = "file"
+                if not _ut_can_read(self, node):
+                    self.errorWrite(f"{self.prog}: cannot open {fpath}: Permission denied\n")
+                    self.exit_code = 1
+                    return
+                try:
+                    data = b"" if node[fs.A_TYPE] == fs.T_DIR else (self.fs.file_contents(rp) or b"")
+                except Exception:
+                    data = b""
+                generic = (_ut_parse(data), float(node[fs.A_CTIME] or time.time()))
+        if src == "btmp" and int(self.user.get("uid", 0)) != 0:
+            node = self.fs.getfile("/var/log/btmp")
+            if node is None or not _ut_can_read(self, node):
+                self.errorWrite(f"{self.prog}: cannot open {shown}: Permission denied\n")
+                self.exit_code = 1
+                return
         boot = _boot(self)
         lt = _login_time(self)
         user = _login_user(self)
@@ -2134,7 +2224,12 @@ class Command_last(HoneyPotCommand):
         v = _visit(self)
         blist = v.H.boots if v is not None else [(boot, None)]
         begins = blist[0][0]
-        if self.prog == "lastb":
+        if generic is not None:
+            recs, begins = _ut_recs(generic[0], self.prog == "lastb", extra)
+            if not generic[0]:
+                begins = generic[1]
+            blist = []
+        elif src == "btmp":
             try:
                 from cowrie.commands import sysextra as _sx
                 fails, begins = _sx.btmp_records(self.protocol)
@@ -2201,7 +2296,7 @@ class Command_last(HoneyPotCommand):
                 line = f"{ut:<{uw}} {tt2:<12} {hh:<16} {when}{tail}"
             lines.append(line)
         self.write("".join(ln + "\n" for ln in lines))
-        self.write(f"\n{self.logfile} begins {_last_date(begins, True)}\n")
+        self.write(f"\n{label} begins {_last_date(begins, True)}\n")
 
     def _parse_time(self, v: str) -> float:
         v = v.strip()
@@ -2229,6 +2324,72 @@ class Command_lastb(Command_last):
 for _p in ("/usr/bin/", "/bin/", ""):
     commands[_p + "last"] = Command_last
     commands[_p + "lastb"] = Command_lastb
+
+
+class Command_utmpdump(HoneyPotCommand):
+    """util-linux 2.38 utmpdump: the records of a utmp/wtmp/btmp file as text (default /var/run/utmp)."""
+
+    def call(self) -> None:
+        path = None
+        args = list(self.args)
+        i = 0
+        while i < len(args):
+            t = args[i]
+            i += 1
+            if t in ("-h", "--help"):
+                self.write("\nUsage:\n utmpdump [options] [filename]\n\nDump UTMP and WTMP files in raw format.\n\nOptions:\n"
+                           " -f, --follow         output appended data as the file grows\n"
+                           " -r, --reverse        write back dumped data into utmp file\n"
+                           " -o, --output <file>  write to file instead of standard output\n"
+                           " -h, --help           display this help\n -V, --version        display version\n\n"
+                           "For more details see utmpdump(1).\n")
+                return
+            if t in ("-V", "--version"):
+                self.write("utmpdump from util-linux 2.38.1\n")
+                return
+            if t in ("-f", "--follow", "-r", "--reverse"):
+                continue
+            if t in ("-o", "--output"):
+                i += 1
+                continue
+            if t.startswith("-") and len(t) > 1:
+                self.errorWrite(f"utmpdump: invalid option -- '{t.lstrip('-')[:1]}'\nTry 'utmpdump --help' for more information.\n")
+                self.exit_code = 1
+                return
+            path = t
+        name = path or "/var/run/utmp"
+        rp = self.fs.resolve_path(name, self.cwd)
+        rp = _real_path(rp, self.fs, follow=True)  # /var/run -> /run
+        node = self.fs.getfile(rp) if self.fs.exists(rp) else None
+        if node is None:
+            self.errorWrite(f"utmpdump: cannot open {name}: No such file or directory\n")
+            self.exit_code = 1
+            return
+        if not _ut_can_read(self, node):
+            self.errorWrite(f"utmpdump: cannot open {name}: Permission denied\n")
+            self.exit_code = 1
+            return
+        self.errorWrite(f"Utmp dump of {name}\n")
+        try:
+            data = b"" if node[fs.A_TYPE] == fs.T_DIR else (self.fs.file_contents(rp) or b"")
+        except Exception:
+            data = b""
+        out = []
+        for r in _ut_parse(data):
+            a = r["addr"]
+            if a[4:] == bytes(12):
+                addr = ".".join(str(b) for b in a[:4])
+            else:
+                import ipaddress as _ip
+                addr = str(_ip.IPv6Address(a))
+            ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(r["sec"])) + f",{r['usec']:06d}+00:00"
+            out.append(f"[{r['type']}] [{r['pid']:05d}] [{r['id'][:4]:<4}] [{r['user']:<8}] [{r['line']:<12}] "
+                       f"[{r['host']:<20}] [{addr:<15}] [{ts}]\n")
+        self.write("".join(out))
+
+
+for _p in ("/usr/bin/", "/bin/", ""):
+    commands[_p + "utmpdump"] = Command_utmpdump
 
 
 # ------------------------------------------------------------------------------------------ uptime / w / who / users

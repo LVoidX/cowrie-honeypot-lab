@@ -342,7 +342,7 @@ put("/etc/hosts", f"""127.0.0.1	localhost
 ff02::1 ip6-allnodes
 ff02::2 ip6-allrouters
 
-# backup clients (office LAN, site-to-site VPN on the gateway)
+10.0.3.14\tbastion-01
 """ + "".join(f"{ip}\t{h}\n" for h, ip, _ in CLIENTS), t=T_BORG + 2000)
 mkdir("/root/.ssh", mode=0o700, t=T_BORG + 2100)
 kh = ""
@@ -1202,7 +1202,7 @@ rsync
 - www01 also pushes its static files to rsyncd (module www01-static) around 02:00
 
 s3
-- offsite-sync uses the backup-s3 profile, keys in ~/.aws. ROTATE THEM, i never did
+- offsite-sync uses the backup-s3 profile, keys in ~/.aws
 
 misc
 - disk alarm is 85% on /srv/backup: run the compact by hand first, then talk to the client owners

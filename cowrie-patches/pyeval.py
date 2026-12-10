@@ -483,6 +483,13 @@ class Frame:
 
 
 # =============================================================================================== interpreter
+
+def _hlen(d):
+    try:
+        return len(d)
+    except Exception:
+        return 0
+
 class Interp:
     def __init__(self, host, filename="<string>", argv=None, src=""):
         self.host = host
@@ -508,7 +515,32 @@ class Interp:
     sock_default_timeout = None
 
     def now(self):
-        return time.time()
+        """round 11 (audit-8 s.5): the script's clocks run on virtual CPU time. Wall time minus what this AST
+        interpreter itself burns (its thread CPU, its GIL yields, the sleeps that pay off cost()) plus vclock = what
+        a real CPython would have needed. So perf_counter around a loop shows CPython's ~20 ms, not the fast path's
+        0.2 ms or the interpreter's 1 s; sleeps, I/O and subprocesses still count in full."""
+        w = time.time()
+        waited = getattr(self.host, "hh_waited", None)
+        if waited is None:
+            return w
+        b = self._mono
+        if b is None:
+            self._mono = (w, waited, self.vclock, self._paid)
+            self._mono_last = w
+            return w
+        # explicit model: only the host's real waits (sleep, stdin, subprocesses, sockets) minus the sleeps that paid
+        # for cost(), plus the virtual CPU clock. The interpreter's own run time and GIL waits never show.
+        v = b[0] + (waited - b[1]) - (self._paid - b[3]) + (self.vclock - b[2])
+        if v > w + 0.06:
+            v = w + 0.06
+        if v < self._mono_last:
+            v = self._mono_last
+        self._mono_last = v
+        return v
+
+    _mono = None
+    _mono_last = 0.0
+    _paid = 0.0
 
     def cost(self, secs):
         """CPU work the real CPython would spend: paid for by actually waiting (so timings look right)."""
@@ -516,7 +548,11 @@ class Interp:
         self.debt += secs
         if self.debt > 0.05:
             d, self.debt = self.debt, 0.0
-            self.sleep(d)
+            t = time.time()
+            try:
+                self.sleep(d)
+            finally:
+                self._paid += time.time() - t
 
     debt = 0.0
 
@@ -1051,7 +1087,10 @@ class Interp:
             return None
         if isinstance(f, TypeObj) and f.pytype is not None:
             return f.fn
-        return lambda *a: self.call(f, list(a), {})
+        def cb(*a):
+            self.vclock += 55e-9  # round 11: a Python-level call from C (sorted key=, map) is not free
+            return self.call(f, list(a), {})
+        return cb
 
     # ---- expressions
     def ev(self, n, fr):
@@ -2949,7 +2988,8 @@ def make_module(it, name):
     if name == "hashlib":
         algos = ["md5", "sha1", "sha224", "sha256", "sha384", "sha512", "sha3_256", "sha3_512", "blake2b", "blake2s"]
         for nm in algos:
-            A[nm] = B(f"openssl_{nm}", (lambda nm: lambda d=b"", **k: PyHash(nm, d))(nm))
+            # round 11: a constructor + update costs what OpenSSL does on this EPYC (~0.45 us + the bytes)
+            A[nm] = B(f"openssl_{nm}", (lambda nm: lambda d=b"", **k: (it.cost(4.5e-7 + _hlen(d) / 4.4e8), PyHash(nm, d))[1])(nm))
         A["new"] = B("new", lambda nm, d=b"", **k: PyHash(nm, d) if nm.lower() in algos else (_ for _ in ()).throw(mkexc("ValueError", f"unsupported hash type {nm}")))
         A["algorithms_available"] = set(algos)
         A["algorithms_guaranteed"] = set(algos)
@@ -3158,8 +3198,14 @@ def extra_module(it, name, A):
     if name == "stat":
         A.update(S_IRUSR=0o400, S_IWUSR=0o200, S_IXUSR=0o100, S_IRWXU=0o700, S_IRGRP=0o40, S_IXGRP=0o10, S_IROTH=0o4,
                  S_IXOTH=0o1, S_ISUID=0o4000, S_IFDIR=0o40000, S_IFREG=0o100000)
-        A["S_ISDIR"] = B("S_ISDIR", lambda m: (m & 0o170000) == 0o40000)
-        A["S_ISREG"] = B("S_ISREG", lambda m: (m & 0o170000) == 0o100000)
+        # round 11: the whole file-type half of the stat module (S_ISCHR on /dev/null was an AttributeError)
+        import stat as _rs
+        for k in dir(_rs):
+            if k[:2] in ("S_", "UF", "SF", "ST") and k not in A and isinstance(getattr(_rs, k), int):
+                A[k] = getattr(_rs, k)
+        for k in ("S_ISDIR", "S_ISREG", "S_ISCHR", "S_ISBLK", "S_ISFIFO", "S_ISLNK", "S_ISSOCK", "S_IMODE", "S_IFMT",
+                  "S_ISDOOR", "S_ISPORT", "S_ISWHT"):
+            A[k] = B(k, (lambda f: lambda m: f(int(m)))(getattr(_rs, k)))
         A["filemode"] = B("filemode", lambda m: __import__("stat").filemode(m))
     if name == "glob":
         A["glob"] = B("glob", lambda p, **k: h.glob(p))

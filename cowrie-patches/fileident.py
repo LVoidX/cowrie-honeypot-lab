@@ -164,7 +164,7 @@ class Command_stat(_sx.Command_stat):
             uid, gid = n[F.A_UID], n[F.A_GID]
             mnt = self.mnt(p)
             self.write(f"  File: {nameline}\n  Size: {size:<10}\tBlocks: {blocks:<10} IO Block: 4096   {typ}\n"
-                       f"Device: {mnt[1]},{mnt[2]}\tInode: {ino:<10} Links: {links}\n"
+                       f"Device: {mnt[1]},{mnt[2]}\tInode: {ino:<10}  Links: " + _sx._devlinks(p, n, links) + "\n"
                        f"Access: ({n[F.A_MODE] & 0o7777:04o}/{self.modestr(n)})  Uid: ({uid:5d}/{self.uname(uid):>8})   "
                        f"Gid: ({gid:5d}/{self.gname(gid):>8})\n"
                        f"Access: {self.tfmt(n, p, 'a')}\nModify: {self.tfmt(n, p, 'm')}\nChange: {self.tfmt(n, p, 'c')}\n"

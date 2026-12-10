@@ -197,3 +197,16 @@ Three parallel agents (shell / filesystem / logs+system), each with its own file
   Oracle`, instance/vnics/identity docs that match cloud-init.log; v1 404; never proxied), one shared per-shell
   rlimit table (ulimit/prlimit//proc/self/limits/python resource agree), `time` charges python/perl CPU, real
   background jobs for sleep/tail -f/ping/yes/endless loops (jobs, kill %N, wait, fg, nohup).
+
+## Round 11: blind audit #8 (2026-12-10 evening, fingerprinting prompt, verdict 97% honeypot, all-new tells)
+- devices/streams (vstream.py): /dev/zero|urandom|yes|pipes no longer capped at 1 MiB (analytic/incremental counts and
+  hashes, bounded memory); /dev nodes are real char/block devices in ls/stat/python/test/find; dd speeds + `time` and
+  python's own clocks physically plausible; /proc/<pid>/maps built from the reading binary (path + inode match);
+  /proc/pressure absent (PSI off); loadavg/top/ls /proc task counts agree; kworkers recycle.
+- bash/python (hh_r11.py, pystd_r11.py): `<>`, `|&`, `{var}>`, `<&N`, read -u, bash's own /dev/tcp|udp semantics
+  (never really connects), `timeout` kills + 124; 111 stdlib modules carry CPython 3.11 names, __file__ paths, S_ISCHR.
+  Offsite S3 sync story now fails since Nov 4 (AccessDenied) instead of impossible nightly successes.
+- sessions/logs: other visitors show with their real user/login/idle time behind a bastion address on the VCN
+  (never their real IP), one shared PID counter, matching journal/ss/last/utmp entries; wtmp stable since Oct 26,
+  `last -f`/`lastb -f`/utmpdump work; journal timestamps get deterministic jitter; grep no longer silently stops on
+  big inputs; README toned down (trail pointer unchanged).

@@ -1050,7 +1050,8 @@ class History:
                 ref = self.proc(bi, t, inc)
                 uid = 1001 if user == "borg" else 0
                 add(t, "CRON", ref, f"pam_unix(cron:session): session opened for user {user}(uid={uid}) by (uid=0)", "cron.service")
-                add(t + 0.0004, "CRON", ref, f"({user}) CMD ({cmd})", "cron.service")
+                add(t + random.Random(f"{self.host}:cronj:{t:.6f}").uniform(0.00018, 0.0011), "CRON", ref, f"({user}) CMD ({cmd})",
+                    "cron.service")
                 if dur == "compact":
                     for k, (a, b, repo) in enumerate(cr):
                         sudo_lines(add, a, b, (ref, 2 + 3 * k), "root", 0, "borg", 1001, "/",
@@ -1090,46 +1091,54 @@ class History:
         ref = self.proc(bi, t, 2)
         port = r.randint(32768, 60999) if r.random() < 0.82 else r.randint(1024, 65535)
         k = r.random()
+        # round 11 (audit-8 s.9): every gap jitters like real sshd/PAM timing (the client's think time, PAM's ~2 s
+        # fail delay, network RTT), from its own seeded rng so the day's main rng - and every other line - is unchanged
+        j = random.Random(f"{self.host}:att:{t:.6f}:{port}")
         if k < 0.13:
             v = r.randrange(5)
             if v == 0:
                 add(t, "sshd", ref, f"Connection closed by {ip} port {port} [preauth]", S)
             elif v == 1:
                 add(t, "sshd", ref, "error: kex_exchange_identification: Connection closed by remote host", S, prio=3)
-                add(t, "sshd", ref, f"Connection closed by {ip} port {port}", S)
+                add(t + j.uniform(0.00002, 0.00011), "sshd", ref, f"Connection closed by {ip} port {port}", S)
             elif v == 2:
                 add(t, "sshd", ref, "error: kex_exchange_identification: read: Connection reset by peer", S, prio=3)
-                add(t, "sshd", ref, f"Connection reset by {ip} port {port}", S)
+                add(t + j.uniform(0.00002, 0.00011), "sshd", ref, f"Connection reset by {ip} port {port}", S)
             elif v == 3:
                 add(t, "sshd", ref, f"banner exchange: Connection from {ip} port {port}: invalid format", S)
             else:
-                add(t + 0.2, "sshd", ref, f"Unable to negotiate with {ip} port {port}: no matching host key type found. "
-                                          "Their offer: ssh-rsa,ssh-dss [preauth]", S)
+                add(t + j.uniform(0.08, 0.6), "sshd", ref, f"Unable to negotiate with {ip} port {port}: no matching host key "
+                                                          "type found. Their offer: ssh-rsa,ssh-dss [preauth]", S)
             return
         user = "root" if (rootbot or r.random() < 0.18) else r.choice(NOISE_USERS)
         bye = r.random() < 0.78
+        t1 = t + j.uniform(0.35, 2.9)            # the client sends its first password
+        t2 = t1 + j.uniform(1.62, 2.45)          # pam_unix fail delay (2 s nominal, randomised by pam_faildelay)
+        t3 = t2 + j.choice((j.uniform(0.04, 0.35), j.uniform(0.3, 1.6)))  # the bot gives up / tries the next one
+        e1, e2 = j.uniform(0.00003, 0.00041), j.uniform(0.00002, 0.00019)
         if user == "root":
-            add(t + 1.6, "sshd", ref, f"pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= "
-                                      f"rhost={ip}  user=root", S, prio=5)
-            add(t + 3.4, "sshd", ref, f"Failed password for root from {ip} port {port} ssh2", S)
-            self.fails.append((t + 3.4, "root", ip))
+            add(t1, "sshd", ref, f"pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= "
+                                 f"rhost={ip}  user=root", S, prio=5)
+            add(t2, "sshd", ref, f"Failed password for root from {ip} port {port} ssh2", S)
+            self.fails.append((t2, "root", ip))
             if bye:
-                add(t + 3.9, "sshd", ref, f"Received disconnect from {ip} port {port}:11: Bye Bye [preauth]", S)
-                add(t + 3.9, "sshd", ref, f"Disconnected from authenticating user root {ip} port {port} [preauth]", S)
+                add(t3, "sshd", ref, f"Received disconnect from {ip} port {port}:11: Bye Bye [preauth]", S)
+                add(t3 + e2, "sshd", ref, f"Disconnected from authenticating user root {ip} port {port} [preauth]", S)
             else:
-                add(t + 4.1, "sshd", ref, f"Connection closed by authenticating user root {ip} port {port} [preauth]", S)
+                add(t3 + j.uniform(0.1, 0.5), "sshd", ref, f"Connection closed by authenticating user root {ip} port {port} "
+                                                          "[preauth]", S)
             return
         add(t, "sshd", ref, f"Invalid user {user} from {ip} port {port}", S)
-        add(t + 1.5, "sshd", ref, "pam_unix(sshd:auth): check pass; user unknown", S, prio=5)
-        add(t + 1.5, "sshd", ref, f"pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= "
+        add(t1, "sshd", ref, "pam_unix(sshd:auth): check pass; user unknown", S, prio=5)
+        add(t1 + e1, "sshd", ref, f"pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= "
                                   f"rhost={ip}", S, prio=5)
-        add(t + 3.3, "sshd", ref, f"Failed password for invalid user {user} from {ip} port {port} ssh2", S)
-        self.fails.append((t + 3.3, user, ip))
+        add(t2, "sshd", ref, f"Failed password for invalid user {user} from {ip} port {port} ssh2", S)
+        self.fails.append((t2, user, ip))
         if bye:
-            add(t + 3.8, "sshd", ref, f"Received disconnect from {ip} port {port}:11: Bye Bye [preauth]", S)
-            add(t + 3.8, "sshd", ref, f"Disconnected from invalid user {user} {ip} port {port} [preauth]", S)
+            add(t3, "sshd", ref, f"Received disconnect from {ip} port {port}:11: Bye Bye [preauth]", S)
+            add(t3 + e2, "sshd", ref, f"Disconnected from invalid user {user} {ip} port {port} [preauth]", S)
         else:
-            add(t + 4.0, "sshd", ref, f"Connection closed by invalid user {user} {ip} port {port} [preauth]", S)
+            add(t3 + j.uniform(0.1, 0.5), "sshd", ref, f"Connection closed by invalid user {user} {ip} port {port} [preauth]", S)
 
     def _timers(self, bi, bs, end):
         add = self.add
@@ -1337,78 +1346,93 @@ def mgr_flags(s, sessions):
 def sudo_lines(add, a, b, pid, user, uid, ruser, ruid, pwd, cmd, unit, tty=None):
     """Debian sudo journal lines of one successful sudo run from a (to b)."""
     add(a, "sudo", pid, f"{user:>8} : {'TTY=' + tty + ' ; ' if tty else ''}PWD={pwd} ; USER={ruser} ; COMMAND={cmd}", unit, 5)
-    add(a + 0.002, "sudo", pid, f"pam_unix(sudo:session): session opened for user {ruser}(uid={ruid}) by {user}(uid={uid})", unit)
+    add(a + random.Random(f"sudoj:{a:.6f}").uniform(0.0011, 0.0034), "sudo", pid,
+        f"pam_unix(sudo:session): session opened for user {ruser}(uid={ruid}) by {user}(uid={uid})", unit)
     if b is not None:
         add(b, "sudo", pid, f"pam_unix(sudo:session): session closed for user {ruser}", unit)
 
 
 def session_lines(s, P, emit, start_mgr, stop_mgr, r):
     """journal lines of one ssh login: P(k) = pid of the session's k-th process (0 = sshd [priv], 2 = systemd --user,
-    3 = (sd-pam), 6 = sshd user@tty). Session numbers are '{S}', sudo ttys '{T}' (filled per visitor)."""
+    3 = (sd-pam), 6 = sshd user@tty). Session numbers are '{S}', sudo ttys '{T}' (filled per visitor).
+    Round 11 (audit-8 s.9): every gap between two lines jitters (own rng per login, so `r` and the rest stay as
+    they were and repeated reads are identical); they used to be fixed offsets (.677350, .681350, .686351 ...)."""
     u, uid, ip, port, st, en = s["user"], s["uid"], s["host"], s["port"], s["st"], s["en"]
     sk = s["key"]
     sc, lg = "session-{S}.scope", "systemd-logind.service"
+    j = random.Random(f"sl-j:{st:.4f}:{u}:{port}")
+    clk = [st]
+
+    def nx(lo, hi):
+        clk[0] += j.uniform(lo, hi)
+        return clk[0]
+
     if s["auth"] == "password":
         acc = f"Accepted password for {u} from {ip} port {port} ssh2"
     else:
         acc = f"Accepted publickey for {u} from {ip} port {port} ssh2: {s['fp']}"
     emit(st, "sshd", P(0), acc, "ssh.service")
-    emit(st + 0.011, "sshd", P(0), f"pam_unix(sshd:session): session opened for user {u}(uid={uid}) by (uid=0)", "ssh.service")
-    emit(st + 0.019, "systemd-logind", 388, f"New session {{S}} of user {u}.", lg, 6, sk)
+    emit(nx(0.0041, 0.0187), "sshd", P(0), f"pam_unix(sshd:session): session opened for user {u}(uid={uid}) by (uid=0)", "ssh.service")
+    emit(nx(0.0029, 0.0141), "systemd-logind", 388, f"New session {{S}} of user {u}.", lg, 6, sk)
     m, rd = f"user@{uid}.service", f"user-runtime-dir@{uid}.service"
     if start_mgr:
-        emit(st + 0.031, "systemd", 1, f"Created slice user-{uid}.slice - User Slice of UID {uid}.", f"user-{uid}.slice")
-        emit(st + 0.034, "systemd", 1, f"Starting {rd} - User Runtime Directory /run/user/{uid}...", rd)
-        emit(st + 0.046, "systemd", 1, f"Finished {rd} - User Runtime Directory /run/user/{uid}.", rd)
-        emit(st + 0.049, "systemd", 1, f"Starting {m} - User Manager for UID {uid}...", m)
-        emit(st + 0.058, "(sd-pam)", P(3), f"pam_unix(systemd-user:session): session opened for user {u}(uid={uid}) by (uid=0)", m)
-        emit(st + 0.071, "systemd", P(2), "Queued start job for default target default.target.", m)
-        emit(st + 0.083, "systemd", P(2), "Created slice app.slice - User Application Slice.", m)
-        emit(st + 0.101, "systemd", P(2), "Reached target default.target - Main User Target.", m)
-        emit(st + 0.102, "systemd", P(2), f"Startup finished in {r.randint(68, 142)}ms.", m)
-        emit(st + 0.104, "systemd", 1, f"Started {m} - User Manager for UID {uid}.", m)
-    emit(st + 0.107, "systemd", 1, f"Started session-{{S}}.scope - Session {{S}} of User {u}.", sc, 6, sk)
+        emit(nx(0.0061, 0.0196), "systemd", 1, f"Created slice user-{uid}.slice - User Slice of UID {uid}.", f"user-{uid}.slice")
+        emit(nx(0.0007, 0.0049), "systemd", 1, f"Starting {rd} - User Runtime Directory /run/user/{uid}...", rd)
+        emit(nx(0.0052, 0.0211), "systemd", 1, f"Finished {rd} - User Runtime Directory /run/user/{uid}.", rd)
+        emit(nx(0.0006, 0.0042), "systemd", 1, f"Starting {m} - User Manager for UID {uid}...", m)
+        emit(nx(0.0043, 0.0162), "(sd-pam)", P(3), f"pam_unix(systemd-user:session): session opened for user {u}(uid={uid}) by (uid=0)", m)
+        emit(nx(0.0071, 0.0233), "systemd", P(2), "Queued start job for default target default.target.", m)
+        emit(nx(0.0049, 0.0187), "systemd", P(2), "Created slice app.slice - User Application Slice.", m)
+        emit(nx(0.0098, 0.0352), "systemd", P(2), "Reached target default.target - Main User Target.", m)
+        emit(nx(0.0002, 0.0019), "systemd", P(2), f"Startup finished in {r.randint(68, 142)}ms.", m)
+        emit(nx(0.0005, 0.0031), "systemd", 1, f"Started {m} - User Manager for UID {uid}.", m)
+    emit(nx(0.0011, 0.0062), "systemd", 1, f"Started session-{{S}}.scope - Session {{S}} of User {u}.", sc, 6, sk)
     for item in s.get("sudo") or []:
         ts, cmd, ref = item
         emit(ts, "sudo", ref, f"{u:>8} : TTY={{T}} ; PWD={s.get('home', '/home/' + u)} ; USER=root ; COMMAND={cmd}", sc, 5, sk)
-        emit(ts + 0.003, "sudo", ref, f"pam_unix(sudo:session): session opened for user root(uid=0) by {u}(uid={uid})", sc, 6, sk)
+        emit(ts + j.uniform(0.0012, 0.0047), "sudo", ref, f"pam_unix(sudo:session): session opened for user root(uid=0) by {u}(uid={uid})", sc, 6, sk)
         if not cmd.endswith("reboot"):
             emit(ts + r.uniform(0.02, 4.0) + (r.uniform(20, 300) if "less" in cmd else 0), "sudo", ref,
                  "pam_unix(sudo:session): session closed for user root", sc, 6, sk)
     if en is None or s.get("down") or en == "gone":
         return
+    clk[0] = en
     emit(en, "sshd", P(0), f"Received disconnect from {ip} port {port}:11: disconnected by user", sc, 6, sk)
-    emit(en + 0.0003, "sshd", P(0), f"Disconnected from user {u} {ip} port {port}", sc, 6, sk)
-    emit(en + 0.004, "sshd", P(0), f"pam_unix(sshd:session): session closed for user {u}", sc, 6, sk)
-    emit(en + 0.009, "systemd", 1, "session-{S}.scope: Deactivated successfully.", sc, 6, sk)
+    emit(nx(0.00006, 0.00058), "sshd", P(0), f"Disconnected from user {u} {ip} port {port}", sc, 6, sk)
+    emit(nx(0.0019, 0.0071), "sshd", P(0), f"pam_unix(sshd:session): session closed for user {u}", sc, 6, sk)
+    emit(nx(0.0024, 0.0093), "systemd", 1, "session-{S}.scope: Deactivated successfully.", sc, 6, sk)
     if s.get("cpu", 0) >= 1:
-        emit(en + 0.009, "systemd", 1, f"session-{{S}}.scope: Consumed {_cpu_str(s['cpu'])} CPU time.", sc, 6, sk)
-    emit(en + 0.012, "systemd-logind", 388, "Session {S} logged out. Waiting for processes to exit.", lg, 6, sk)
-    emit(en + 0.015, "systemd-logind", 388, "Removed session {S}.", lg, 6, sk)
+        emit(nx(0.00001, 0.00009), "systemd", 1, f"session-{{S}}.scope: Consumed {_cpu_str(s['cpu'])} CPU time.", sc, 6, sk)
+    emit(nx(0.0013, 0.0058), "systemd-logind", 388, "Session {S} logged out. Waiting for processes to exit.", lg, 6, sk)
+    emit(nx(0.0012, 0.0049), "systemd-logind", 388, "Removed session {S}.", lg, 6, sk)
     if stop_mgr:
-        t = en + 10.1
+        clk[0] = en + 10.0 + j.uniform(0.004, 0.21)  # UserStopDelaySec=10s
+        t = clk[0]
         emit(t, "systemd", 1, f"Stopping {m} - User Manager for UID {uid}...", m)
-        emit(t + 0.002, "systemd", P(2), "Activating special unit exit.target...", m)
-        emit(t + 0.031, "systemd", P(2), "Reached target exit.target - Exit the Session.", m)
-        emit(t + 0.041, "systemd", 1, f"{m}: Deactivated successfully.", m)
-        emit(t + 0.041, "systemd", 1, f"Stopped {m} - User Manager for UID {uid}.", m)
-        emit(t + 0.052, "systemd", 1, f"Stopping {rd} - User Runtime Directory /run/user/{uid}...", rd)
-        emit(t + 0.061, "systemd", 1, f"run-user-{uid}.mount: Deactivated successfully.", f"run-user-{uid}.mount")
-        emit(t + 0.066, "systemd", 1, f"{rd}: Deactivated successfully.", rd)
-        emit(t + 0.066, "systemd", 1, f"Stopped {rd} - User Runtime Directory /run/user/{uid}.", rd)
-        emit(t + 0.078, "systemd", 1, f"Removed slice user-{uid}.slice - User Slice of UID {uid}.", f"user-{uid}.slice")
+        emit(nx(0.0008, 0.0041), "systemd", P(2), "Activating special unit exit.target...", m)
+        emit(nx(0.0151, 0.0412), "systemd", P(2), "Reached target exit.target - Exit the Session.", m)
+        emit(nx(0.0061, 0.0179), "systemd", 1, f"{m}: Deactivated successfully.", m)
+        emit(nx(0.00002, 0.00021), "systemd", 1, f"Stopped {m} - User Manager for UID {uid}.", m)
+        emit(nx(0.0047, 0.0168), "systemd", 1, f"Stopping {rd} - User Runtime Directory /run/user/{uid}...", rd)
+        emit(nx(0.0049, 0.0137), "systemd", 1, f"run-user-{uid}.mount: Deactivated successfully.", f"run-user-{uid}.mount")
+        emit(nx(0.0021, 0.0083), "systemd", 1, f"{rd}: Deactivated successfully.", rd)
+        emit(nx(0.00002, 0.00019), "systemd", 1, f"Stopped {rd} - User Runtime Directory /run/user/{uid}.", rd)
+        emit(nx(0.0064, 0.0191), "systemd", 1, f"Removed slice user-{uid}.slice - User Slice of UID {uid}.", f"user-{uid}.slice")
 
 
 def down_lines(s, P0, emit, be):
     """A session still open when the box rebooted."""
     sk, u = s["key"], s["user"]
     sc = "session-{S}.scope"
-    t = be - 2.3
+    j = random.Random(f"dl-j:{s['st']:.4f}:{u}")
+    t = be - 2.3 + j.uniform(-0.03, 0.03)
+    t1 = t + j.uniform(0.021, 0.058)
+    t2 = t1 + j.uniform(0.004, 0.017)
     emit(t, "systemd", 1, f"Stopping session-{{S}}.scope - Session {{S}} of User {u}...", sc, 6, sk)
-    emit(t + 0.04, "sshd", P0, f"pam_unix(sshd:session): session closed for user {u}", sc, 6, sk)
-    emit(t + 0.05, "systemd", 1, "session-{S}.scope: Deactivated successfully.", sc, 6, sk)
-    emit(t + 0.05, "systemd", 1, f"Stopped session-{{S}}.scope - Session {{S}} of User {u}.", sc, 6, sk)
-    emit(t + 0.06, "systemd-logind", 388, "Removed session {S}.", "systemd-logind.service", 6, sk)
+    emit(t1, "sshd", P0, f"pam_unix(sshd:session): session closed for user {u}", sc, 6, sk)
+    emit(t2, "systemd", 1, "session-{S}.scope: Deactivated successfully.", sc, 6, sk)
+    emit(t2 + j.uniform(0.00002, 0.0002), "systemd", 1, f"Stopped session-{{S}}.scope - Session {{S}} of User {u}.", sc, 6, sk)
+    emit(t2 + j.uniform(0.004, 0.012), "systemd-logind", 388, "Removed session {S}.", "systemd-logind.service", 6, sk)
 
 
 _H_LOCK = _threading.Lock()
@@ -1544,9 +1568,35 @@ def _pc_entry(proto, create=True):
     return e
 
 
+_PC_GLOBAL = "*"  # round 11 (audit-8 s.7): ONE pid counter for the whole box, shared by every visitor
+
+
+def _pc_clock(proto):
+    """The box-wide pid clock of the running boot: {"b": [[base, n], ...] sorted by base, "fs": {session: first pid}}.
+    Round 8-10 kept one clock per visitor IP, so a concurrent visitor's sshd/bash pids came from ANOTHER counter and
+    could be lower than pids handed out earlier (audit-8: sshd 185898 after 190562). Created once from the union of
+    the old per-IP clocks, so every pid handed out from now on is above all of them."""
+    _pc_load()
+    _host, b0 = _host_boot(proto)
+    key = f"{int(b0)}|{_PC_GLOBAL}"
+    e = _PC["data"].get(key)
+    if e is None:
+        with _PC_LOCK:
+            e = _PC["data"].get(key)
+            if e is None:
+                runs = []
+                for k, v in list(_PC["data"].items()):
+                    if k.startswith(f"{int(b0)}|") and isinstance(v, dict):
+                        runs.extend([int(b), int(c)] for b, c in v.get("b") or [])
+                runs.sort(key=lambda x: x[0])
+                e = _PC["data"][key] = {"b": runs, "s": {}, "j": [], "fs": {}, "t": time.time()}
+    e.setdefault("fs", {})
+    return e
+
+
 def _pc_shift_fn(proto):
     """p -> p + allocations below p (unshifted history pid of the running boot)."""
-    e = _pc_entry(proto, create=False)
+    e = _pc_clock(proto)
     if not e or not e["b"]:
         return None
     bases, cum, n = [], [], 0
@@ -1582,7 +1632,7 @@ def alloc_pids(proto, n: int = 1, t: float | None = None) -> int:
     H = history(host, b0, t)
     base = H.place(t) if t >= b0 else 30000
     with _PC_LOCK:
-        e = _pc_entry(proto)
+        e = _pc_clock(proto)
         runs = e["b"]
         k = sum(c for _b, c in runs)
         if runs and base < runs[-1][0]:
@@ -1591,6 +1641,11 @@ def alloc_pids(proto, n: int = 1, t: float | None = None) -> int:
             runs[-1][1] += n
         else:
             runs.append([base, n])
+            if len(runs) > 6000:  # bounded: fold the oldest runs into their neighbours (old history pids move a bit)
+                for i in range(0, 1000, 1):
+                    runs[i][1] += runs[i + 1][1]
+                    runs[i + 1][1] = 0
+                runs[:] = [r for r in runs if r[1]]
         e["t"] = t
     _pc_dirty()
     return base + k
@@ -1636,6 +1691,14 @@ def init_login_pid(proto) -> None:
         first = alloc_pids(proto, 7, max(lt, time.time() - 5))
         with _PC_LOCK:
             _pc_entry(proto)["s"][f"{lt:.1f}"] = first
+            try:  # round 11: other visitors find this login's pids after it ended (journal of a foreign session)
+                fs = _pc_clock(proto)["fs"]
+                fs[str(proto.getProtoTransport().transportId)] = first
+                if len(fs) > 4000:
+                    for k in list(fs)[:1000]:
+                        del fs[k]
+            except Exception:
+                pass
         p = first + 6
         proto.login_pid = p
         proto.last_pid = p
@@ -1840,7 +1903,7 @@ def _my_logins(proto, before: float):
             en = "gone" if r["start"] < _LG_START else None
         else:
             en = max(en, r["start"] + 0.5)
-        out.append((r["start"], en, r["user"], r["ip"], r["port"], r["pty"]))
+        out.append((r["start"], en, r["user"], r["ip"], r["port"], r["pty"], sid))
     out.sort(key=lambda x: x[0])
     return out[-600:]
 
@@ -1883,25 +1946,121 @@ class Visit:
         except Exception:
             real = []
         vis = []
-        for i, (st, en, u, ip, port, pty) in enumerate(real):
+        for i, (st, en, u, ip, port, pty, sid_) in enumerate(real):
             if H.boot_index(st) != cur_bi:
                 continue
             r = random.Random(f"{host}:real:{int(st)}")
             uid_, home_ = _UIDS.get(u, (self.uid, self.home))
             vis.append(dict(st=st, en=en, user=u, uid=uid_, home=home_, host=ip, port=port or r.randint(40000, 64999),
                             auth="password", fp="", bi=cur_bi, kind="real", key=("r", int(st * 10)), down=False, sudo=[],
-                            pty=pty, cpu=0.0 if en in (None, "gone") else (en - st) * 0.003,
+                            pty=pty, sid=sid_, cpu=0.0 if en in (None, "gone") else (en - st) * 0.003,
                             pid=login_pid_at(proto, st) or shift_pid(proto, H.place(st), st)))
         cur = dict(st=lt - 0.25, en=None, user=self.user, uid=self.uid, home=self.home, host=self.ip, port=self.port,
                    auth="password", fp="", bi=cur_bi, kind="cur", key=("cur",), down=False, sudo=[], cpu=0.0, pid=lp - 6)
         vis.append(cur)
         self.excl = {s["key"] for s in H.sessions if s["kind"] == "admin" and not s.get("down") and s["en"] > lt - 120}
+        self.login_pid = lp
+        self._vis, self._host, self._lines, self._times = vis, host, None, None
+        self._cur_bi, self._fsig, self._fchk, self.sid = cur_bi, None, 0.0, None
+        self._setup(self._foreign(now))
+
+    # round 11 (audit-8 s.7): logins from OTHER visitors (other source IPs) that overlap one of this visitor's own
+    # sessions are real logins on this box as far as this visitor can tell (w/ps/ss show them), so they get the
+    # whole story: journal (Accepted password, pam_unix, logind New session, session scope, logout), wtmp/last, ss.
+    # Their source address is always the VCN bastion (procdyn.BASTION), never their real IP; pids come from the
+    # box-wide pid clock; the tty is the one the registry gave them while they were logged in.
+    def _foreign(self, now):
+        out = {}
+        try:
+            from cowrie.shell import procdyn as _pd
+        except Exception:
+            return []
+        H, lt, proto = self.H, self.lt, self.proto
+        mine = str(getattr(proto, "realClientIP", None) or getattr(proto, "clientIP", None) or "")
+        try:
+            me = str(proto.getProtoTransport().transportId)
+        except Exception:
+            me = ""
+        fs = _pc_clock(proto).get("fs", {})
+        own = [(v["st"], v["en"]) for v in self._vis]
+        cut = min([a for a, _b in own] + [lt])
+        bs = H.boots[-1][0]
+
+        def overlaps(st, en):
+            e1 = now if en is None else (_LG_START if en == "gone" else en)
+            for a, b in own:
+                b2 = now if b is None else (_LG_START if b == "gone" else b)
+                if st < b2 and e1 > a:
+                    return True
+            return False
+
+        def add(sid, st, en, user, pid, tty):
+            uid_, home_ = _UIDS.get(user, (0 if user == "root" else 1000, "/root" if user == "root" else "/home/" + user))
+            port = 32768 + int(_md5("bastion-port:" + sid)[:8], 16) % 28200
+            cpu = 0.0 if en in (None, "gone") else max(0.0, en - st) * 0.002
+            out[sid] = dict(st=st, en=en, user=user, uid=uid_, home=home_, host=_pd.BASTION, port=port, auth="password",
+                            fp="", bi=self._cur_bi, kind="foreign", key=("f", sid), down=False, sudo=[], pty=True,
+                            cpu=cpu, pid=pid, tty=tty)
+
+        scan = scan_logins()
+        for ls in _pd.sessions():
+            q = ls["ref"]()
+            if q is None or q is proto or ls["pts"] is None or not ls.get("sid"):
+                continue
+            if ls["ip"] == mine:
+                continue  # the same client: shown as itself (see `live` in _setup)
+            lp = int(getattr(q, "login_pid", 0) or 0)
+            st = float(ls["t"]) - 0.12  # sshd logs "Accepted" just before it writes utmp (= w / utmpdump)
+            add(ls["sid"], st, None, ls["user"], (lp - 6) if lp else shift_pid(proto, H.place(st), st), f"pts/{ls['pts']}")
+        for sid, r in list(scan.items()):
+            st = r["start"]
+            if not st or st < cut - 4 * 3600 or st < bs or sid == me or sid in out or r["ip"] == mine or not r["pty"]:
+                continue
+            en = r["end"]
+            if en is None:
+                if st >= _LG_START:
+                    continue  # still connected, but not (or no longer) in the registry: no pty session
+                en = "gone"
+            else:
+                en = max(en, st + 0.5)
+            if not overlaps(st, en):
+                continue
+            lt0 = _pd.login_t(sid)
+            if lt0:
+                st = float(lt0) - 0.12  # the same login time it had while it was live
+            add(sid, st, en, r["user"], fs.get(sid) or shift_pid(proto, H.place(st), st), _pd.pts_log(sid))
+        return sorted(out.values(), key=lambda x: x["st"])
+
+    def _maybe_refresh(self):
+        now = time.time()
+        if now - self._fchk < 2.0:
+            return
+        self._fchk = now
+        ended = False
+        open_ = [v for v in self._vis if v["kind"] == "real" and v["en"] is None and v.get("sid")]
+        if open_:  # an own earlier login (same client) that was live when this one started has logged out since
+            scan = scan_logins()
+            for v in open_:
+                r = scan.get(v["sid"])
+                if r and r.get("end"):
+                    v["en"] = max(float(r["end"]), v["st"] + 0.5)
+                    v["cpu"] = (v["en"] - v["st"]) * 0.003
+                    ended = True
+        fr = self._foreign(now)
+        if ended or tuple((f["key"], f["en"] is None, f["en"]) for f in fr) != self._fsig:
+            self._setup(fr)
+
+    def _setup(self, foreign):
+        H, lt, proto, now, host, vis, cur_bi = self.H, self.lt, self.proto, time.time(), self._host, self._vis, self._cur_bi
+        self._fsig = tuple((f["key"], f["en"] is None, f["en"]) for f in foreign)
+        self._foreign_list = foreign
         # round 10: live logins come from the shared registry (procdyn): own tty, the other visitors' ttys, and a
         # foreign login's FROM via shown_ip (never another visitor's real address)
         live, live_tty, my_tty = [], {}, None
         try:
             from cowrie.shell import procdyn as _pd
             my_tty = _pd.tty_of(proto)
+            mine = str(getattr(proto, "realClientIP", None) or getattr(proto, "clientIP", None) or "")
             for ls in _pd.sessions():
                 q = ls["ref"]()
                 if q is None or q is proto:
@@ -1911,21 +2070,30 @@ class Visit:
                 if hit is not None:
                     live_tty[hit["key"]] = tt
                     continue
-                if ls["pts"] is None:
-                    continue
+                if ls["pts"] is None or ls["ip"] != mine:
+                    continue  # another visitor: a "foreign" session (self._foreign), or no pty
                 uid_, home_ = _UIDS.get(ls["user"], (ls["uid"], "/home/" + ls["user"]))
                 live.append(dict(st=ls["t"], en=None, user=ls["user"], uid=uid_, home=home_, host=_pd.shown_ip(ls, proto),
-                                 port=40000 + ls["seq"] % 25000, auth="password", fp="", bi=cur_bi, kind="live",
+                                 port=_pd.shown_port(ls, proto), auth="password", fp="", bi=cur_bi, kind="live",
                                  key=("live", ls["seq"]), down=False, sudo=[], pty=True, cpu=0.0,
                                  pid=int(getattr(q, "login_pid", 0) or 0) or (H.place(ls["t"]) + 6)))
                 live_tty[("live", ls["seq"])] = tt
+            for v in vis:  # an own earlier login keeps the tty the registry gave it while it was live
+                if v["kind"] == "real" and v["key"] not in live_tty and v.get("pty", True) and v.get("sid"):
+                    t0 = _pd.pts_log(v["sid"])
+                    if t0:
+                        live_tty[v["key"]] = t0
+            for f in foreign:
+                if f.get("tty"):
+                    live_tty[f["key"]] = f["tty"]
         except Exception:
             pass
-        sess = [s for s in H.sessions if s["key"] not in self.excl] + vis + live
+        sess = [s for s in H.sessions if s["key"] not in self.excl] + vis + live + foreign
         # pts numbers: lowest free; ttys in use right now (registry) are never handed to history sessions
         busy = {int(t[4:]) for t in list(live_tty.values()) + [my_tty or "pts/0"] if t.startswith("pts/")}
         tty = {}
-        placed = []
+        placed = [(s["st"], _NS_END(s, now), int(live_tty[s["key"]][4:])) for s in sess
+                  if s["key"] in live_tty and live_tty[s["key"]].startswith("pts/")]
         for s in sorted([x for x in sess if x["kind"] not in ("borg", "cur", "live") and x.get("pty", True)
                          and x["key"] not in live_tty], key=lambda x: x["st"]):
             e = _NS_END(s, now)
@@ -1948,17 +2116,20 @@ class Visit:
             for s in sorted([x for x in sess if x["bi"] == bi], key=lambda x: x["st"]):
                 k += 1
                 num[s["key"]] = k
+        if self.sid is not None and num.get(("cur",)) != self.sid:
+            num[("cur",)] = self.sid  # $XDG_SESSION_ID was handed out at login: it never changes
         self.num, self.tty, self.sessions = num, tty, sess
         self.sid = num[("cur",)]
-        self.login_pid = lp
-        self._vis, self._host, self._lines, self._times = vis, host, None, None
+        self._lines = None
 
     def _ledger_ver(self):
         e = _pc_entry(self.proto, create=False)
-        return (len(e["b"]), sum(c for _b, c in e["b"]), len(e["j"])) if e else None
+        c = _pc_clock(self.proto)
+        return (len(c["b"]), sum(n for _b, n in c["b"]), len(e["j"]) if e else 0, self._fsig)
 
     @property
     def lines(self):
+        self._maybe_refresh()
         if self._lines is None or getattr(self, "_lv", None) != self._ledger_ver():
             self._build()
         return self._lines
@@ -1979,7 +2150,7 @@ class Visit:
         def emit(t, ident, pid, msg, unit=None, prio=6, sk=None):
             extra.append((t, ident, pid, msg, unit, False, prio, sk))
 
-        for s in vis:
+        for s in vis + list(getattr(self, "_foreign_list", None) or []):
             a, b = mgr_flags(s, [x for x in sess if x["uid"] == s["uid"]])
             p0 = s["pid"]
             session_lines(s, lambda k, p0=p0: p0 + k, emit, a, b, random.Random(f"{host}:vl:{int(s['st'])}"))
@@ -2018,12 +2189,16 @@ class Visit:
 
     def wtmp(self):
         """(login, logout|None|'gone'|_Down, user, tty, host, pid) newest first, current login included."""
+        self._maybe_refresh()
         out = []
         for s in self.sessions:
             if s["kind"] == "borg":
                 continue
             if s["kind"] == "live":
                 out.append((s["st"], None, s["user"], self.tty.get(s["key"], "pts/0"), s["host"], s["pid"]))
+                continue
+            if s["kind"] == "foreign":
+                out.append((s["st"], s["en"], s["user"], self.tty.get(s["key"], "pts/0"), s["host"], s["pid"] + 6))
                 continue
             if s["kind"] == "cur":
                 if self.pty:
@@ -2153,6 +2328,12 @@ REPO_TARGET = {"sql01": 824, "nas01": 759, "smtp01": 298, "www01": 331}  # live 
 REPO_STORE = {"sql01": 0.17, "nas01": 0.22, "smtp01": 0.42, "www01": 0.36}  # stored share of what a client sends
 SEG_MAX = 524_288_000
 S3_IP = "52.218.97.235"  # s3.eu-west-1.amazonaws.com
+# round 11 (audit-8 s.11): the nightly S3 sync claimed uploads nobody could verify. Since the night after the admin's
+# hand-off (2026-10-21) the backup-s3 key lost its bucket rights (policy cleanup during offboarding), so every 03:15
+# offsite-sync dies within seconds with AccessDenied on the first ListObjectsV2 -- weeks of failures nobody has read.
+# HTTPS egress itself works (same as curl/wget on the real VM), only the permission is gone.
+OFFSITE_BROKEN = calendar.timegm((2026, 11, 4, 3, 12, 0))
+OFFSITE_ERR = "fatal error: An error occurred (AccessDenied) when calling the ListObjectsV2 operation: Access Denied\n"
 
 
 def borg_night(host: str, day: int):
@@ -2172,6 +2353,8 @@ def offsite_run(host: str, day: int, nightly: int | None = None):
     """(cron start, duration, bytes uploaded) of the 03:15 offsite-sync."""
     r = random.Random(f"{host}:offsite:{day}")
     t = day * DAY + 3 * 3600 + 15 * 60 + 1 + r.uniform(0.003, 0.08)
+    if t >= OFFSITE_BROKEN:  # round 11: aws starts (~1.2 s), one ListObjectsV2 -> 403, nothing sent
+        return t, r.uniform(1.9, 3.6), 0
     if nightly is None:
         nightly = sum(x[4] for x in borg_night(host, day))
     d = r.uniform(420, 720)
@@ -2365,6 +2548,10 @@ def borg_log(proto, name: str, now: float | None = None):
         for st, en in runs:
             if st + 0.01 <= now:
                 out.append((st + 0.01, f"{_isots(st + 0.01)} offsite-sync start\n"))
+            if st >= OFFSITE_BROKEN:  # round 11: set -e -> no "done" line after the aws failure
+                if en - 0.03 <= now:
+                    out.append((en - 0.03, OFFSITE_ERR))
+                continue
             if en - 0.04 <= now:
                 out.append((en - 0.04, f"{_isots(en - 0.04)} offsite-sync done\n"))
     elif name == "check.log":
@@ -4459,6 +4646,21 @@ class SockBase(Base):
                              proc=[(comm, pid, fd)], uid=0, v6=la.startswith("["), comm=comm, pid=pid, fd=fd))
         rows.append(dict(netid="tcp", state="ESTAB", rq=0, sq=0, la=ip, lp=22, pa=self.fmt_addr(cip), pp=cport,
                          proc=[("sshd", p2, 4), ("sshd", p1, 4)], uid=self.uid, v6=False, comm="sshd", pid=p2, fd=4))
+        try:  # round 11 (audit-8 s.7): every other login on the box has its :22 connection too (= w / ps / journal)
+            from cowrie.shell import procdyn as _pd
+            for s in _pd.sessions():
+                q = s["ref"]()
+                if q is None or q is self.protocol or not _pd.visible(s, self.protocol):
+                    continue
+                lp = int(getattr(q, "login_pid", 0) or 0)
+                if not lp:
+                    continue
+                rows.append(dict(netid="tcp", state="ESTAB", rq=0, sq=0, la=ip, lp=22,
+                                 pa=self.fmt_addr(_pd.shown_ip(s, self.protocol)), pp=_pd.shown_port(s, self.protocol),
+                                 proc=[("sshd", lp, 4), ("sshd", lp - 6, 4)], uid=int(s["uid"]), v6=False, comm="sshd",
+                                 pid=lp, fd=4))
+        except Exception:
+            pass
         try:  # jobs running right now: borg pushes over ssh, offsite-sync's aws -> S3 (= ps)
             for j in running_jobs(self.protocol):
                 if not j.get("sock"):
@@ -4469,7 +4671,9 @@ class SockBase(Base):
                                      proc=[("sshd", j["pid"], 4), ("sshd", j["pid"] - 6, 4)], uid=0, v6=False,
                                      comm="sshd", pid=j["pid"], fd=4))
                 else:
-                    rows.append(dict(netid="tcp", state="ESTAB", rq=0, sq=random.randint(30000, 980000), la=ip,
+                    _den = j.get("start", 0) >= OFFSITE_BROKEN  # round 11: only the 403'd ListObjectsV2
+                    rows.append(dict(netid="tcp", state="ESTAB", rq=0,
+                                     sq=0 if _den else random.randint(30000, 980000), la=ip,
                                      lp=lport, pa=rip, pp=rport, proc=[("aws", j["pid"], 7)], uid=0, v6=False,
                                      comm="aws", pid=j["pid"], fd=7))
         except Exception:
@@ -4549,7 +4753,7 @@ class Command_ss(SockBase):
             if procs:
                 if self.is_root:
                     proc = "users:(" + ",".join(f'("{c}",pid={p},fd={d})' for c, p, d in s["proc"]) + ")"
-                elif s["state"] == "ESTAB":
+                elif s["state"] == "ESTAB" and int(s.get("uid", -1)) == self.uid:  # ss -p: own processes only
                     proc = f'users:(("sshd",pid={s["proc"][0][1]},fd=4))'
             table.append((s["netid"], s["state"], str(s["rq"]), str(s["sq"]), la, lp, s["pa"], pp, proc))
         if not table and "H" in f:
@@ -5374,7 +5578,7 @@ class Command_stat(Base):
 
     def modestr(self, n) -> str:
         m = n[F.A_MODE]
-        t = {F.T_DIR: "d", F.T_LINK: "l"}.get(n[F.A_TYPE], "-")
+        t = {F.T_DIR: "d", F.T_LINK: "l", F.T_CHR: "c", F.T_BLK: "b"}.get(n[F.A_TYPE], "-")
         s = ""
         for i, c in enumerate("rwxrwxrwx"):
             s += c if m & (1 << (8 - i)) else "-"
@@ -5475,7 +5679,7 @@ class Command_stat(Base):
             ino = _ino(p, self.fs, follow=n[F.A_TYPE] != F.T_LINK)
             uid, gid = n[F.A_UID], n[F.A_GID]
             self.write(f"  File: {nameline}\n  Size: {size:<10}\tBlocks: {blocks:<10} IO Block: 4096   {typ}\n"
-                       f"Device: {self.mnt(p)[1]},{self.mnt(p)[2]}\tInode: {ino:<10} Links: {links}\n"
+                       f"Device: {self.mnt(p)[1]},{self.mnt(p)[2]}\tInode: {ino:<10}  Links: " + _devlinks(p, n, links) + "\n"
                        f"Access: ({n[F.A_MODE] & 0o7777:04o}/{self.modestr(n)})  Uid: ({uid:5d}/{self.uname(uid):>8})   "
                        f"Gid: ({gid:5d}/{self.gname(gid):>8})\n"
                        f"Access: {self.tfmt(n, p, 'a')}\nModify: {self.tfmt(n, p, 'm')}\nChange: {self.tfmt(n, p, 'c')}\n"
@@ -5543,6 +5747,18 @@ class Command_stat(Base):
             i += 1
         return "".join(out)
 
+
+
+def _devlinks(p, n, links):
+    """round 11: coreutils 9.1 default format: 'Links: %-5h Device type: %Hr,%Lr' for device nodes."""
+    if n[F.A_TYPE] in (F.T_CHR, F.T_BLK):
+        try:
+            from cowrie.commands.devices import rdev
+            mm = rdev(p, n) or (0, 0)
+        except Exception:
+            mm = (0, 0)
+        return f"{links:<5} Device type: {mm[0]},{mm[1]}"
+    return str(links)
 
 _reg(Command_stat, "stat")
 
@@ -5969,7 +6185,11 @@ class Command_timeout(Base):
             self.errorWrite(f"timeout: failed to run command '{cmd}': No such file or directory\n")
             self.exit(127)
             return True
-        self.exec_command(self.pp, cls, *cargs)
+        try:  # r11: argv0 + a real deadline for any command
+            from cowrie.shell import hh_r11 as _r11
+            _r11.run_with_deadline(self, secs, cmd, cls, cargs)
+        except ImportError:
+            self.exec_command(self.pp, cls, *cargs)
         return True
 
 
@@ -7007,6 +7227,10 @@ class Command_watch(Base):
             self.write(f"sh: 1: {argv[0]}: not found\n")
             self.exit(127)
             return True
+        try:
+            self.pp.argv0 = argv[0]
+        except Exception:
+            pass
         self.exec_command(self.pp, cls, *argv[1:])
         return True
 
