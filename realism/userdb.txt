@@ -1,0 +1,21 @@
+# lab 2026-12-09: realistic logins (was Cowrie's default "anything works", a well-known tell)
+root:x:666666
+root:x:admin
+root:x:password
+root:x:12345
+root:x:1234
+root:x:12345678
+root:x:123456789
+root:x:qwerty
+root:x:111111
+root:x:abc123
+root:x:toor
+root:x:admin123
+root:x:root2025
+root:x:passw0rd
+root:x:P@ssw0rd
+root:x:changeme
+root:x:vizxv
+mark:x:mark
+mark:x:mark123
+mark:x:Zomer2024

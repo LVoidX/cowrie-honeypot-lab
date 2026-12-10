@@ -1,0 +1,110 @@
+#!/bin/bash
+# Re-apply all lab Cowrie realism patches (idempotent). Run on the honeypot as root after copying
+# D:\Claude\lab\honeypot\patches to /home/cowrie/cowrie/patches; re-run after every Cowrie update.
+set -e
+C=/home/cowrie/cowrie
+cd $C
+chown -R cowrie:cowrie patches
+sudo -u cowrie cowrie-env/bin/python patches/bang_negation.py
+sudo -u cowrie cowrie-env/bin/python patches/shift_return.py
+sudo -u cowrie cowrie-env/bin/python patches/trap.py
+sudo -u cowrie cowrie-env/bin/python patches/case_quotes.py
+sudo -u cowrie cowrie-env/bin/python patches/glob_expand.py
+sudo -u cowrie cowrie-env/bin/python patches/exit126.py
+# which: print only the first PATH match (stock printed every match), unless -a
+sudo -u cowrie cowrie-env/bin/python - <<'PY'
+import pathlib
+p = pathlib.Path("src/cowrie/commands/which.py"); s = p.read_text()
+old = '                    found = True\n'
+new = '                    found = True\n                    break  # lab realism patch: first match only\n'
+if "lab realism patch" not in s:
+    assert s.count(old) == 1, "which.py changed upstream"
+    p.write_text(s.replace(old, new)); print("which patched")
+else:
+    print("which already patched")
+PY
+# fixed boot date ([honeypot] boot_epoch) so uptime/top/last/proc agree with ps START "Oct21" across restarts;
+# ps: the session's sshd/bash/ps rows say START = now (stock "Jul22"/"06:30") and "sshd: root@pts/0" like Debian 12
+sudo -u cowrie cowrie-env/bin/python - <<'PY'
+import pathlib
+p = pathlib.Path("src/cowrie/shell/protocol.py"); s = p.read_text()
+old = '        return float(self.getProtoTransport().factory.starttime) - boot_offset()\n'
+new = ('        epoch = CowrieConfig.getint("honeypot", "boot_epoch", fallback=0)  # lab realism patch\n'
+       '        if epoch > 0:\n            return float(epoch)\n' + old)
+if "lab realism patch" not in s:
+    assert s.count(old) == 1, "protocol.py changed upstream"
+    p.write_text(s.replace(old, new)); print("boot_epoch patched")
+else:
+    print("boot_epoch already patched")
+p = pathlib.Path("src/cowrie/commands/ps.py"); s = p.read_text()
+if 'random.Random(id(self.protocol))' not in s:
+    now = '__import__("time").strftime("%H:%M")'
+    for a, b in [('% "Jul22",', f'% {now},'), ('% "06:30",', f'% {now},'),
+                 ('% "/usr/sbin/sshd: %s@pts/0"', '% "sshd: %s@pts/0"'),
+                 # same sshd/bash PIDs for the whole session (and in top), above every listed PID
+                 ('process = random.randint(4000, 8000)', 'process = random.Random(id(self.protocol)).randint(32000, 33000)')]:
+        assert a in s or b in s, a
+        s = s.replace(a, b)
+    if "lab realism patch" not in s:
+        s = "# lab realism patch: session START/sshd name/stable PIDs\n" + s
+    p.write_text(s); print("ps patched")
+else:
+    print("ps already patched")
+PY
+# tftp: errors go to stderr (stdout went into `| sh`, which then "ran" the error text) and read like busybox
+# ("tftp: timeout"), not a raw Python "[Errno 1] Operation not permitted" (egress is blocked on purpose)
+sudo -u cowrie cowrie-env/bin/python - <<'PY'
+import pathlib
+p = pathlib.Path("src/cowrie/commands/tftp.py"); s = p.read_text()
+if "lab realism patch" not in s:
+    for a, b in [('self.write("tftp: Transfer timed out\\n")', 'self.errorWrite("tftp: timeout\\n")'),
+                 ('self.write(f"tftp: {error_msg}\\n")', 'self.errorWrite("tftp: timeout\\n")'),
+                 ('self.write(f"tftp: bad port', 'self.errorWrite(f"tftp: bad port'),
+                 ('self.write(f"tftp: {self.hostname}: Name', 'self.errorWrite(f"tftp: {self.hostname}: Name'),
+                 ('self.write(f"tftp: {self.file_to_get}: No such', 'self.errorWrite(f"tftp: {self.file_to_get}: No such')]:
+        assert s.count(a) == 1, a
+        s = s.replace(a, b)
+    p.write_text("# lab realism patch: busybox-style tftp errors on stderr\n" + s); print("tftp patched")
+else:
+    print("tftp already patched")
+PY
+# extra coreutils module
+install -o cowrie -g cowrie -m 644 patches/coreutils_extra.py src/cowrie/commands/coreutils_extra.py
+grep -q '"coreutils_extra"' src/cowrie/commands/__init__.py || \
+  sed -i 's/^command_modules = \[$/command_modules = [\n    "coreutils_extra",  # lab realism patch/' src/cowrie/commands/__init__.py
+# firewall-true ping/ssh (2026-12-09): own module, must be LAST in command_modules so it overrides ping.py/ssh.py
+install -o cowrie -g cowrie -m 644 patches/netfw.py src/cowrie/commands/netfw.py
+grep -q '"netfw"' src/cowrie/commands/__init__.py || \
+  sed -i 's/^    "yum",$/    "yum",\n    "netfw",  # lab realism patch: firewall-true ping\/ssh, must stay LAST/' src/cowrie/commands/__init__.py
+# 2026-12-10 blind-audit round: shell basics (env, $BASH_VERSION/$PPID/..., ~ expansion, cd -), Unix permissions for
+# non-root users, cut -c/-b, and five command modules. They go BEFORE netfw in command_modules (later modules override).
+sudo -u cowrie cowrie-env/bin/python patches/shell_basics.py
+sudo -u cowrie cowrie-env/bin/python patches/perms.py
+sudo -u cowrie cowrie-env/bin/python patches/cut_chars.py
+sudo -u cowrie cowrie-env/bin/python patches/proc_dynamic.py  # /proc/self + /proc/$$ + session pids, kernel/random/boot_id
+sudo -u cowrie cowrie-env/bin/python patches/grep_fix.py  # GNU grep 3.8 clone (-v/-n/-o/-r/-A.., BRE/ERE), egrep/fgrep/rgrep
+for m in shellbits fmtcmds sysextra dfmount sudofix; do
+  install -o cowrie -g cowrie -m 644 patches/$m.py src/cowrie/commands/$m.py
+  grep -q "\"$m\"" src/cowrie/commands/__init__.py ||     sed -i "s/^    \"netfw\",/    \"$m\",  # lab realism patch
+    \"netfw\",/" src/cowrie/commands/__init__.py
+done
+# ifconfig/ip: link-local address derived from the MAC (EUI-64, fe80::) instead of a random "fexx::"
+sudo -u cowrie cowrie-env/bin/python - <<'PY'
+import pathlib
+p = pathlib.Path("src/cowrie/commands/ifconfig.py"); s = p.read_text()
+if "EUI-64" not in s:
+    old = [l for l in s.splitlines() if l.startswith("inet6 = ")][0]
+    p.write_text(s.replace(old, '_m = [int(x, 16) for x in HWaddr.split(":")]  # lab realism patch: EUI-64 link-local from the MAC\n'
+                            'inet6 = f"fe80::{_m[0] ^ 2:x}{_m[1]:02x}:{_m[2]:02x}ff:fe{_m[3]:02x}:{_m[4]:02x}{_m[5]:02x}/64"'))
+    print("ifconfig patched")
+PY
+# The filesystem itself (var/custom-fs.pickle + honeyfs + realism/rootfs) is NOT rebuilt here: it survives Cowrie updates.
+# To rebuild it: tools/rootfs_fetch.py -> /root/hp-rootfs once, then as root
+#   python3 patches/build_fs.py /home/cowrie/cowrie /root/hp-rootfs   (always starts from var/custom-fs.pickle.orig)
+# config: own process list (realism/processes.json) + fixed boot date 2026-10-21 03:12 UTC
+grep -q '^processes = ' etc/cowrie.cfg || sed -i 's|^\[shell\]$|[shell]\nprocesses = /home/cowrie/cowrie/realism/processes.json|' etc/cowrie.cfg
+grep -q '^boot_epoch = ' etc/cowrie.cfg || sed -i 's|^\[honeypot\]$|[honeypot]\nboot_epoch = 1792552320|' etc/cowrie.cfg
+sudo -u cowrie env PYTHONPATH=src cowrie-env/bin/python -c "import cowrie.shell.honeypot, cowrie.shell.protocol, cowrie.commands.base, cowrie.commands.coreutils_extra, cowrie.commands.netfw, cowrie.commands.shellbits, cowrie.commands.fmtcmds, cowrie.commands.sysextra, cowrie.commands.dfmount, cowrie.commands.sudofix, cowrie.commands.which, cowrie.commands.ps; print('imports ok')"
+systemctl restart cowrie
+sleep 6
+systemctl is-active cowrie

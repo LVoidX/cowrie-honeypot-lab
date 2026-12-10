@@ -1,0 +1,39 @@
+[    0.000000] Linux version 6.1.0-21-amd64 (debian-kernel@lists.debian.org) (gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40) #1 SMP PREEMPT_DYNAMIC Debian 6.1.90-1 (2024-05-03)
+[    0.000000] Command line: BOOT_IMAGE=/boot/vmlinuz-6.1.0-21-amd64 root=UUID=3f1c6b2e-8d4a-4f0e-9a51-2c7d1e6b9f04 ro console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0
+[    0.000000] BIOS-provided physical RAM map:
+[    0.000000] BIOS-e820: [mem 0x0000000000000000-0x000000000009fbff] usable
+[    0.000000] BIOS-e820: [mem 0x000000000009fc00-0x000000000009ffff] reserved
+[    0.000000] BIOS-e820: [mem 0x00000000000f0000-0x00000000000fffff] reserved
+[    0.000000] BIOS-e820: [mem 0x0000000000100000-0x00000000bffdafff] usable
+[    0.000000] BIOS-e820: [mem 0x00000000bffdb000-0x00000000bfffffff] reserved
+[    0.000000] BIOS-e820: [mem 0x0000000100000000-0x000000013fffffff] usable
+[    0.000000] NX (Execute Disable) protection: active
+[    0.000000] SMBIOS 2.8 present.
+[    0.000000] DMI: QEMU Standard PC (i440FX + PIIX, 1996), BIOS 1.16.2-debian-1.16.2-1 04/01/2014
+[    0.000000] Hypervisor detected: KVM
+[    0.000000] kvm-clock: Using msrs 4b564d01 and 4b564d00
+[    0.000001] kvm-clock: using sched offset of 5873192034 cycles
+[    0.000004] clocksource: kvm-clock: mask: 0xffffffffffffffff max_cycles: 0x1cd42e4dffb, max_idle_ns: 881590591483 ns
+[    0.003621] tsc: Detected 2445.406 MHz processor
+[    0.014318] Memory: 4011532K/4193772K available (14342K kernel code, 2331K rwdata, 9056K rodata, 2796K init, 17384K bss, 181980K reserved, 0K cma-reserved)
+[    0.016502] SLUB: HiAlign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1
+[    0.031894] smp: Bringing up secondary CPUs ...
+[    0.032571] smp: Brought up 1 node, 2 CPUs
+[    0.240117] PCI: Using configuration type 1 for base access
+[    0.412843] virtio-pci 0000:00:03.0: virtio_pci: leaving for legacy driver
+[    0.583210] Freeing unused kernel image (initmem) memory: 2796K
+[    0.583944] Run /init as init process
+[    0.832590] scsi host0: Virtio SCSI HBA
+[    0.841227] scsi 0:0:0:0: Direct-Access     QEMU     QEMU HARDDISK    2.5+ PQ: 0 ANSI: 5
+[    0.856301] sd 0:0:0:0: [sda] 104857600 512-byte logical blocks: (53.7 GB/50.0 GiB)
+[    0.856719] sd 0:0:0:0: [sda] Write Protect is off
+[    0.871002]  sda: sda1 sda14 sda15
+[    0.873215] sd 0:0:0:0: [sda] Attached SCSI disk
+[    1.204715] EXT4-fs (sda1): mounted filesystem with ordered data mode. Quota mode: none.
+[    1.493318] systemd[1]: systemd 252.22-1~deb12u1 running in system mode (+PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified)
+[    1.493325] systemd[1]: Detected virtualization kvm.
+[    1.493330] systemd[1]: Detected architecture x86-64.
+[    1.497841] systemd[1]: Hostname set to <bkp-node-04>.
+[    1.912406] EXT4-fs (sda1): re-mounted. Quota mode: none.
+[    2.318074] virtio_net virtio1 ens3: renamed from eth0
+[    2.904561] audit: type=1400 audit(1793761922.812:2): apparmor="STATUS" operation="profile_load" profile="unconfined" name="lsb_release" pid=231 comm="apparmor_parser"

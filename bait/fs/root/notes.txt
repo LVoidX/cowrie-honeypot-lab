@@ -1,0 +1,5 @@
+TODO (backup box)
+- nightly db dump -> /root/backup-db.sql, then sync to s3 with the backup-s3 profile (keys in ~/.aws)
+- office vpn config in /etc/wireguard/wg0.conf, only for restores!!
+- rotate the aws keys before january
+- remove this file
