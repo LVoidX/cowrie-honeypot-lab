@@ -19,6 +19,7 @@
 #  #8 `history -c; history | wc -l` = 0 is what bash 5.2.15 prints (checked on Debian 12 with a pty): no change.
 from __future__ import annotations
 
+import math
 import struct as _struct
 import time
 
@@ -199,11 +200,18 @@ if _sx is not None and not getattr(_sx.Visit._foreign, "_r12", False):
             st = float(ls["t"]) - 0.12
             add(ls["sid"], st, None, ls["user"], (lp - 6) if lp else sx.shift_pid(proto, H.place(st), st),
                 f"pts/{ls['pts']}")
-        lo = max(bs, cut - 4 * 3600)
+        lo = max(bs, cut - 12 * 3600)
         for sid, r in list(scan.items()):
             st = r["start"]
             if not st or st < lo or sid == me or sid in out or r["ip"] == mine or not r["pty"]:
                 continue
+            if st < cut:
+                # r15 (audit #16: "root key logins start exactly at 23:20" = the old hard 4 h window): logins before the
+                # viewer's first one thin out with age instead of stopping at an edge; during its visits all stay
+                age = cut - st
+                keep_p = 0.55 * math.exp(-age / 10800.0)
+                if int(sx._md5("fade:" + sid)[:8], 16) / 0xFFFFFFFF >= keep_p:
+                    continue
             if P.is_follower(sid):
                 continue
             if P.login_t(sid) is None and sx._burst_follower(scan, sid, r, bs):

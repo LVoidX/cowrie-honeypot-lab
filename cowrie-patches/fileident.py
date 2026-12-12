@@ -266,7 +266,7 @@ Description:
 _LONG = {"--alias": "a", "--all-fqdns": "A", "--boot": "b", "--domain": "d", "--fqdn": "f", "--long": "f",
          "--file": "F", "--ip-address": "i", "--all-ip-addresses": "I", "--short": "s", "--yp": "y", "--nis": "y",
          "--version": "V", "--help": "h"}
-ETH0_ADDR = "10.0.3.158"  # = what `ip a` / ifconfig show for eth0
+ETH0_ADDR = "10.0.3.81"  # = what `ip a` / ifconfig show for eth0
 
 
 class Command_hostname(HoneyPotCommand):

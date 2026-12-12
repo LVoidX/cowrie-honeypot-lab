@@ -1112,6 +1112,12 @@ for _pf in ("cmdline", "stat", "loadavg", "swaps", "diskstats", "uptime"):
     if node(f"/proc/{_pf}") is None:
         node("/proc")[A_CONTENTS].append([_pf, T_FILE, 0, 0, 0, stat.S_IFREG | 0o444, BOOT, None, None, None])
 
+# r15 (audit a17 item 3): realistic upload names + dump data come from one module (also run in place on live)
+import importlib.util as _ilu
+_sd_spec = _ilu.spec_from_file_location("r15_sampledata", os.path.join(os.path.dirname(os.path.abspath(__file__)), "r15_sampledata.py"))
+_sd = _ilu.module_from_spec(_sd_spec)
+_sd_spec.loader.exec_module(_sd)
+
 # ---- www01's rsync tree (21.4 GB "total size" in rsyncd.log): /var/www/shared of a small web shop
 _rs = "/srv/backup/rsync/www01-static"
 _r = rnd("www01-static-tree")
@@ -1147,6 +1153,9 @@ for _y, _m in _months:
                 _tot += sz // (12 if w < 300 else 5)
         d[A_CONTENTS].append([f"{name}.{ext}", T_FILE, 1001, 1001, sz, stat.S_IFREG | 0o644, t, None, None, None])
         _tot += sz
+    # r15: the names above only keep the rng stream (= sizes/mtimes) as before; they become WordPress-style names
+    # (phone/camera/screenshot/WhatsApp/uniqid/Dutch slugs, -150x150 thumbs); byte total per image group unchanged
+    _sd.rename_upload_dir(d[A_CONTENTS], up)
 for sub, files in (("css", [("style.min.css", 184_220), ("vendor.min.css", 92_310), ("print.css", 4_118)]),
                    ("js", [("app.min.js", 412_903), ("vendor.min.js", 1_203_771), ("checkout.min.js", 88_120)]),
                    ("fonts", [("inter-var.woff2", 324_112), ("inter-var-italic.woff2", 348_890)]),
@@ -1158,7 +1167,7 @@ for sub, files in (("css", [("style.min.css", 184_220), ("vendor.min.css", 92_31
                                                  ts("2025-09-12 14:02:11") + _r.randint(0, 9_000_000), None, None, None])
 print("www01-static files:", sum(1 for _ in walk(node(_rs), _rs)), "bytes:", _tot)
 
-# ---- root's history + hand-off = the borg box (keeps the trail: .bash_history -> README -> .lost+found)
+# ---- root's history + hand-off = the borg box (keeps the trail: .bash_history -> README -> .hi)
 _GB_ROOT_HIST = """df -h
 df -h /srv/backup
 lsblk
@@ -1272,157 +1281,17 @@ if node("/root/.aws") is not None:
     node("/root/.aws")[A_CTIME], node("/root/.aws")[A_MODE] = _aws_t + 21, stat.S_IFDIR | 0o755
 _bait_set("/etc/wireguard/wg0.conf", None, int(T_WG + 4 * 60 + 12), 0o600)
 _bait_set("/root/notes.txt", None, int(T_WG + 9 * 60 + 40), 0o644)
-# round 11b (owner's decision): the MySQL-dump canarytoken is gone. backup-db.sql is now an ordinary mysqldump of the
-# studentportal db (fictional rows, bcrypt-looking hashes; admin/backup_svc as before), 0600 like a root-made dump
-# (it was 0644 inside the 700 /root, which read as bait placement). The dump date in the file = its mtime.
-_STUDENTPORTAL_DUMP = """-- MySQL dump 10.13  Distrib 8.0.36, for Linux (x86_64)
---
--- Host: 10.40.7.11    Database: studentportal
--- ------------------------------------------------------
--- Server version	8.0.36
-
-/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
-/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */;
-/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */;
-/*!50503 SET NAMES utf8mb4 */;
-/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */;
-/*!40103 SET TIME_ZONE='+00:00' */;
-/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;
-/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;
-/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
-/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */;
-
---
--- Table structure for table `accounts`
---
-
-DROP TABLE IF EXISTS `accounts`;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
-CREATE TABLE `accounts` (
-  `id` int NOT NULL AUTO_INCREMENT,
-  `username` varchar(64) NOT NULL,
-  `pw_hash` char(60) NOT NULL,
-  `role` varchar(16) NOT NULL DEFAULT 'student',
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `username` (`username`)
-) ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-/*!40101 SET character_set_client = @saved_cs_client */;
-
---
--- Dumping data for table `accounts`
---
-
-LOCK TABLES `accounts` WRITE;
-/*!40000 ALTER TABLE `accounts` DISABLE KEYS */;
-INSERT INTO `accounts` VALUES (1,'admin','$2y$10$Q8m1eN0vYk3rTqv7cZr7reXo0b2Yg1pD4xHn6sLkW9uJvA3fT5c2e','admin'),(2,'backup_svc','$2y$10$Zp4hL9wQe2rTy6uI8oP0aeKj3hG5fD7sA1zX9cV2bN4mQ6wE8rT0y','service');
-/*!40000 ALTER TABLE `accounts` ENABLE KEYS */;
-UNLOCK TABLES;
-
---
--- Table structure for table `courses`
---
-
-DROP TABLE IF EXISTS `courses`;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
-CREATE TABLE `courses` (
-  `id` int NOT NULL AUTO_INCREMENT,
-  `code` varchar(16) NOT NULL,
-  `title` varchar(128) NOT NULL,
-  `ects` tinyint unsigned NOT NULL DEFAULT '5',
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `code` (`code`)
-) ENGINE=InnoDB AUTO_INCREMENT=7 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-/*!40101 SET character_set_client = @saved_cs_client */;
-
---
--- Dumping data for table `courses`
---
-
-LOCK TABLES `courses` WRITE;
-/*!40000 ALTER TABLE `courses` DISABLE KEYS */;
-INSERT INTO `courses` VALUES (1,'ICT-101','Introduction to Programming',5),(2,'ICT-114','Networks and Routing',5),(3,'ICT-121','Databases',5),(4,'ICT-133','IT Service Management',3),(5,'ICT-140','Linux Administration',5),(6,'ICT-152','Security Basics',3);
-/*!40000 ALTER TABLE `courses` ENABLE KEYS */;
-UNLOCK TABLES;
-
---
--- Table structure for table `enrollments`
---
-
-DROP TABLE IF EXISTS `enrollments`;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
-CREATE TABLE `enrollments` (
-  `id` int NOT NULL AUTO_INCREMENT,
-  `student_id` int NOT NULL,
-  `course_id` int NOT NULL,
-  `enrolled_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  `grade` decimal(3,1) DEFAULT NULL,
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `student_course` (`student_id`,`course_id`),
-  KEY `course_id` (`course_id`),
-  CONSTRAINT `enrollments_ibfk_1` FOREIGN KEY (`student_id`) REFERENCES `students` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `enrollments_ibfk_2` FOREIGN KEY (`course_id`) REFERENCES `courses` (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=41 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-/*!40101 SET character_set_client = @saved_cs_client */;
-
---
--- Dumping data for table `enrollments`
---
-
-LOCK TABLES `enrollments` WRITE;
-/*!40000 ALTER TABLE `enrollments` DISABLE KEYS */;
-INSERT INTO `enrollments` VALUES (1,1,1,'2024-09-13 09:00:34',7.2),(2,1,2,'2024-09-19 11:29:34',8.0),(3,1,5,'2024-09-12 09:32:09',7.5),(4,1,6,'2024-09-12 14:42:17',8.5),(5,2,2,'2024-09-13 16:42:36',8.0),(6,2,5,'2024-09-19 16:31:14',6.0),(7,3,1,'2024-09-12 10:05:04',5.5),(8,3,2,'2024-09-18 09:29:22',6.5),(9,3,6,'2024-09-15 11:54:11',8.5),(10,4,2,'2024-09-20 16:01:11',4.5),(11,4,6,'2024-09-16 15:32:05',4.5),(12,5,2,'2024-09-13 17:25:43',6.5),(13,5,5,'2024-09-20 16:53:08',6.5),(14,6,5,'2024-09-19 14:50:32',6.0),(15,6,6,'2024-09-13 16:22:21',5.5),(16,7,2,'2024-09-17 09:34:34',6.8),(17,7,3,'2024-09-16 08:12:13',5.5),(18,7,4,'2024-09-14 17:54:33',7.2),(19,7,6,'2024-09-12 10:21:35',4.5),(20,8,2,'2025-09-18 12:05:31',9.0),(21,8,3,'2025-09-11 13:45:57',6.5),(22,8,5,'2025-09-10 11:20:06',NULL),(23,9,1,'2025-09-19 13:11:53',4.5),(24,9,2,'2025-09-18 15:06:58',7.5),(25,9,6,'2025-09-11 10:29:50',NULL),(26,10,1,'2025-09-17 14:36:08',5.5),(27,10,2,'2025-09-15 15:10:56',8.0),(28,10,6,'2025-09-10 09:08:20',NULL),(29,11,1,'2025-09-13 11:11:58',5.0),(30,11,2,'2025-09-16 15:26:16',7.2),(31,11,6,'2025-09-19 13:35:25',NULL),(32,12,1,'2025-09-15 16:12:29',5.5),(33,12,2,'2025-09-18 08:01:27',9.0),(34,12,5,'2025-09-08 17:30:40',NULL),(35,12,6,'2025-09-11 11:08:25',NULL),(36,13,2,'2025-09-08 10:00:30',7.0),(37,13,4,'2025-09-19 17:57:43',NULL),(38,13,6,'2025-09-14 15:20:28',NULL),(39,14,3,'2025-09-10 09:57:21',7.0),(40,14,6,'2025-09-20 15:24:54',NULL);
-/*!40000 ALTER TABLE `enrollments` ENABLE KEYS */;
-UNLOCK TABLES;
-
---
--- Table structure for table `students`
---
-
-DROP TABLE IF EXISTS `students`;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
-CREATE TABLE `students` (
-  `id` int NOT NULL AUTO_INCREMENT,
-  `student_no` varchar(16) NOT NULL,
-  `first_name` varchar(64) NOT NULL,
-  `last_name` varchar(64) NOT NULL,
-  `email` varchar(128) NOT NULL,
-  `pw_hash` char(60) NOT NULL,
-  `cohort` smallint NOT NULL,
-  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `student_no` (`student_no`),
-  UNIQUE KEY `email` (`email`)
-) ENGINE=InnoDB AUTO_INCREMENT=15 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-/*!40101 SET character_set_client = @saved_cs_client */;
-
---
--- Dumping data for table `students`
---
-
-LOCK TABLES `students` WRITE;
-/*!40000 ALTER TABLE `students` DISABLE KEYS */;
-INSERT INTO `students` VALUES (1,'s2400137','Anna','Voorbeeld','a.voorbeeld@student.studentportal.local','$2y$10$Zv3Y/AIVlV6DnzHfa.0M60fPH77etfkzOTR/pk80RP5cp10HZH1VB',2024,'2024-09-04 12:26:41'),(2,'s2400174','Jan','Proefmans','j.proefmans@student.studentportal.local','$2y$10$nbnba1MeIkR096GykuKQgjOXD3PoVksc0Fan7QVmKhWVgIY.aOStv',2024,'2024-09-01 12:34:32'),(3,'s2400211','Sanne','Testbeek','s.testbeek@student.studentportal.local','$2y$10$HAeB/Bmxt7mVkROH2qDrKxGpinffzZRdey8NmH/IvaHGoiJANIR6h',2024,'2024-09-05 14:14:45'),(4,'s2400248','Pieter','Fictief','p.fictief@student.studentportal.local','$2y$10$R1hVtz5zJZi2KcHtTIDZwF.FLYHVMhDbQ75m1.kNzK0F6r.4VNEeG',2024,'2024-09-01 09:24:39'),(5,'s2400285','Lotte','Demo','l.demo@student.studentportal.local','$2y$10$Bw5Qt4JAgygkyNGvM89E8tR7Dsi2tsa.1LG5Y2tsmOC8G9Plv.JaK',2024,'2024-09-01 11:29:47'),(6,'s2400322','Daan','Steekproef','d.steekproef@student.studentportal.local','$2y$10$AkjTi3yzjHgmrswNazB/KhdMpVU4mzHuJJH8W7Nw0/KGU.Vl9fwpl',2024,'2024-09-03 16:27:53'),(7,'s2400359','Fleur','Placeholder','f.placeholder@student.studentportal.local','$2y$10$26NhUk1JlZvZ82hwzJPJxyJlgKf031wRl1.exIgIV6Ch1izZftuEU',2024,'2024-09-05 15:43:14'),(8,'s2400396','Bram','Oefenaar','b.oefenaar@student.studentportal.local','$2y$10$eVq5UrSF7uMXgzhyetjk3ZCPTZwsYcViRK2kf1W/Y/QrFG4/j7nPo',2025,'2025-09-03 09:11:07'),(9,'s2400433','Noor','Testkamp','n.testkamp@student.studentportal.local','$2y$10$GFYin1n98AKzVbtI9zm.KXKjhxPb.bYceNlbPw6UX/NfOYEOVyg4H',2025,'2025-09-05 16:15:03'),(10,'s2400470','Ruben','Dummy','r.dummy@student.studentportal.local','$2y$10$zABENquHdUQD5MT3rNlQvWDgQnvZ1pF7AvT4pO5QrSv0k180mDLMq',2025,'2025-09-05 16:11:58'),(11,'s2400507','Iris','Voorproef','i.voorproef@student.studentportal.local','$2y$10$AOFXjdx29k.kRymQedXF4a.uQI.kxyy81s1GyBkt8tMmZHPJ4pRuu',2025,'2025-09-06 12:52:06'),(12,'s2400544','Thijs','Probeer','t.probeer@student.studentportal.local','$2y$10$iI4NMZg.Qv.QSi6mryg8P9UV4Efx1nasa/HxG5PbIJJB3vGeshuy6',2025,'2025-09-01 09:09:25'),(13,'s2400581','Eva','Nepdorp','e.nepdorp@student.studentportal.local','$2y$10$SlS23BXz.Fa2JdBnIne4mf8PPpU6B2Py77qCZ1tN9fML7O86fIjGD',2025,'2025-09-06 12:32:50'),(14,'s2400618','Lars','Mockveld','l.mockveld@student.studentportal.local','$2y$10$BQhkilUl.LRPu.oAxbf46tFmgXOkuNxmj6KgZBMfPlvb9PNuf7IyY',2025,'2025-09-02 09:37:10');
-/*!40000 ALTER TABLE `students` ENABLE KEYS */;
-UNLOCK TABLES;
-/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;
-
-/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
-/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;
-/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;
-/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;
-/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;
-/*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
-/*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
-
--- Dump completed on 2026-10-29 14:06:31
-"""
+# round 11b (owner's decision): the MySQL-dump canarytoken is gone; backup-db.sql is an ordinary dump of the
+# studentportal db, 0600 like a root-made dump (it was 0644 inside the 700 /root, which read as bait placement).
+# r15 (audit a17 item 3): it was a 9 KB MySQL dump of 14 "Anna Voorbeeld"-style students at studentportal.local.
+# Now r15_sampledata.studentportal_dump(): a pg_dump (sql01 runs PostgreSQL 15, = its borg archives) of ~1,450
+# fictional students / ~21k enrollments, seeded. The bytes live in honeyfs only (no 1 MB copy in the pickle node).
+_SQ_DATA = _sd.studentportal_dump()
 _sq = node("/root/backup-db.sql")
 if _sq is not None:
-    _bait_set("/root/backup-db.sql", _STUDENTPORTAL_DUMP.encode(), ts("2026-10-29 14:06:33"), 0o600)
+    _bait_set("/root/backup-db.sql", _SQ_DATA, ts("2026-10-29 14:06:33"), 0o600)
+    honeyfs_write("/root/backup-db.sql", _SQ_DATA)
+    _sq[A_CONTENTS] = None
     _sq[A_UID] = _sq[A_GID] = 0
 
 # ---------------------------------------------------------------- round 8 follow-up
@@ -1504,10 +1373,7 @@ _VCN = "vcn03170937"            # OCI console default name (created 2025-03-17 0
 _SUB = "sub03170937"
 _DOM = f"{_SUB}.{_VCN}.oraclevcn.com"
 _OCID = "ocid1.instance.oc1.eu-amsterdam-1.an" + _b64.b32encode(hashlib.sha256(("ocid" + HOST).encode()).digest()).decode().lower().rstrip("=")[:58]
-try:
-    _IP = re.search(r"inet (10\.[\d.]+)/", subprocess.run(["ip", "-4", "-o", "addr"], capture_output=True, text=True).stdout).group(1)
-except Exception:
-    _IP = "10.0.3.158"
+_IP = "10.0.3.81"  # a17: = fileident.ETH0_ADDR (the emulated eth0), never the host VM's real IP
 _CI_V = "22.4.2-1+deb12u1"
 _RESOLV = ("# Your system has been configured with 'manage-resolv-conf' set to true.\n"
            "# As a result, cloud-init has written this file with configuration data\n"
@@ -1833,8 +1699,11 @@ def _ci_up(t):
 _CIB = [(FIRSTBOOT, True)] + [(BOOT - 9 * 86400 + 118, False), (BOOT - 492, False), (BOOT, False)]
 _cil, _cio = [], []
 for _b, _first in _CIB:
-    u = lambda s: _b + s  # noqa: E731
-    _cil += [f"{_ci_ts(u(5.97))} - util.py[DEBUG]: Cloud-init v. 22.4.2 running 'init-local' at {_ci_up(u(5.97))}. Up 5.97 seconds.",
+    # a17: per-boot jitter (identical uptimes/ms across boots read as a template); deterministic per boot
+    _jr = _rr.Random(int(_b))
+    _jk = _jr.uniform(0.93, 1.11)
+    u = lambda s, _b=_b, _jk=_jk, _jr=_jr: _b + s * _jk + _jr.uniform(0, 0.004)  # noqa: E731
+    _cil += [f"{_ci_ts(u(5.97))} - util.py[DEBUG]: Cloud-init v. 22.4.2 running 'init-local' at {_ci_up(u(5.97))}. Up {u(5.97) - _b:.2f} seconds.",
              f"{_ci_ts(u(5.98))} - main.py[DEBUG]: No kernel command line url found.",
              f"{_ci_ts(u(5.98))} - main.py[DEBUG]: Closing stdin.",
              f"{_ci_ts(u(5.99))} - util.py[DEBUG]: Writing to /var/log/cloud-init.log - ab: [640] 0 bytes",
@@ -1855,7 +1724,7 @@ for _b, _first in _CIB:
              (f"{_ci_ts(u(6.75))} - util.py[DEBUG]: Writing to /etc/systemd/network/10-cloud-init-eth0.network - wb: [644] 79 bytes" if _first else
               f"{_ci_ts(u(6.75))} - stages.py[DEBUG]: Not re-applying network configuration: instance id unchanged"),
              f"{_ci_ts(u(6.88))} - handlers.py[DEBUG]: finish: init-local: SUCCESS: searching for local datasources",
-             f"{_ci_ts(u(7.12))} - util.py[DEBUG]: Cloud-init v. 22.4.2 running 'init' at {_ci_up(u(7.12))}. Up 7.12 seconds.",
+             f"{_ci_ts(u(7.12))} - util.py[DEBUG]: Cloud-init v. 22.4.2 running 'init' at {_ci_up(u(7.12))}. Up {u(7.12) - _b:.2f} seconds.",
              f"{_ci_ts(u(7.40))} - util.py[DEBUG]: Running command ['ip', '--json', 'addr'] with allowed return codes [0] (shell=False, capture=True)",
              f"{_ci_ts(u(8.91))} - cc_growpart.py[DEBUG]: '/' NOCHANGE: no change necessary (/dev/sda, 1)",
              f"{_ci_ts(u(9.02))} - cc_resizefs.py[DEBUG]: Resizing (via resize2fs) took 0.004 seconds" if _first else
@@ -1871,13 +1740,13 @@ for _b, _first in _CIB:
                  f"{_ci_ts(u(10.02))} - cc_users_groups.py[DEBUG]: Adding user debian",
                  f"{_ci_ts(u(10.05))} - distros/__init__.py[WARNING]: Unable to add group 'floppy' to user debian: group already exists"]
     _cil += [f"{_ci_ts(u(9.61))} - handlers.py[DEBUG]: finish: init-network: SUCCESS: searching for network datasources",
-             f"{_ci_ts(u(11.23))} - util.py[DEBUG]: Cloud-init v. 22.4.2 running 'modules:config' at {_ci_up(u(11.23))}. Up 11.23 seconds.",
+             f"{_ci_ts(u(11.23))} - util.py[DEBUG]: Cloud-init v. 22.4.2 running 'modules:config' at {_ci_up(u(11.23))}. Up {u(11.23) - _b:.2f} seconds.",
              f"{_ci_ts(u(11.98))} - handlers.py[DEBUG]: finish: modules-config: SUCCESS: running modules for config",
-             f"{_ci_ts(u(13.85))} - util.py[DEBUG]: Cloud-init v. 22.4.2 running 'modules:final' at {_ci_up(u(13.85))}. Up 13.85 seconds.",
-             f"{_ci_ts(u(14.36))} - util.py[DEBUG]: Cloud-init v. 22.4.2 finished at {_ci_up(u(14.36))}. Datasource DataSourceOracle.  Up 14.36 seconds",
+             f"{_ci_ts(u(13.85))} - util.py[DEBUG]: Cloud-init v. 22.4.2 running 'modules:final' at {_ci_up(u(13.85))}. Up {u(13.85) - _b:.2f} seconds.",
+             f"{_ci_ts(u(14.36))} - util.py[DEBUG]: Cloud-init v. 22.4.2 finished at {_ci_up(u(14.36))}. Datasource DataSourceOracle.  Up {u(14.36) - _b:.2f} seconds",
              f"{_ci_ts(u(14.37))} - handlers.py[DEBUG]: finish: modules-final: SUCCESS: running modules for final"]
-    _cio += [f"Cloud-init v. 22.4.2 running 'init-local' at {_ci_up(u(5.97))}. Up 5.97 seconds.",
-             f"Cloud-init v. 22.4.2 running 'init' at {_ci_up(u(7.12))}. Up 7.12 seconds.",
+    _cio += [f"Cloud-init v. 22.4.2 running 'init-local' at {_ci_up(u(5.97))}. Up {u(5.97) - _b:.2f} seconds.",
+             f"Cloud-init v. 22.4.2 running 'init' at {_ci_up(u(7.12))}. Up {u(7.12) - _b:.2f} seconds.",
              "ci-info: ++++++++++++++++++++++++++++++++++++++Net device info+++++++++++++++++++++++++++++++++++++++",
              "ci-info: +--------+------+----------------------------+---------------+--------+-------------------+",
              "ci-info: | Device |  Up  |          Address           |      Mask     | Scope  |     Hw-Address    |",
@@ -1893,9 +1762,9 @@ for _b, _first in _CIB:
                  "Your public key has been saved in /etc/ssh/ssh_host_ecdsa_key.pub",
                  "Generating public/private ed25519 key pair.", "Your identification has been saved in /etc/ssh/ssh_host_ed25519_key",
                  "Your public key has been saved in /etc/ssh/ssh_host_ed25519_key.pub"]
-    _cio += [f"Cloud-init v. 22.4.2 running 'modules:config' at {_ci_up(u(11.23))}. Up 11.23 seconds.",
-             f"Cloud-init v. 22.4.2 running 'modules:final' at {_ci_up(u(13.85))}. Up 13.85 seconds.",
-             f"Cloud-init v. 22.4.2 finished at {_ci_up(u(14.36))}. Datasource DataSourceOracle.  Up 14.36 seconds"]
+    _cio += [f"Cloud-init v. 22.4.2 running 'modules:config' at {_ci_up(u(11.23))}. Up {u(11.23) - _b:.2f} seconds.",
+             f"Cloud-init v. 22.4.2 running 'modules:final' at {_ci_up(u(13.85))}. Up {u(13.85) - _b:.2f} seconds.",
+             f"Cloud-init v. 22.4.2 finished at {_ci_up(u(14.36))}. Datasource DataSourceOracle.  Up {u(14.36) - _b:.2f} seconds"]
 put("/var/log/cloud-init.log", "\n".join(_cil) + "\n", gid=4, mode=0o640, t=BOOT + 14)
 put("/var/log/cloud-init-output.log", "\n".join(_cio) + "\n", gid=4, mode=0o640, t=BOOT + 14)
 

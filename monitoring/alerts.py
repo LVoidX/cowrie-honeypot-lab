@@ -10,10 +10,13 @@ and unknown commands - but only the FIRST time a command name is ever seen, minu
 Unknown commands still alert (first time a name is ever seen, junk filtered). Probes, run attempts, failed fetches and repeat samples are only counted (the 19:00 digest
 and the dashboard HONEYPOT tab still show them). Pi-hole blocking still works for everything."""
 import json, os, re, subprocess, time, collections
-STATE = "/opt/lab/honeypot-alerts.json"
+# 2026-12-12: the same script also watches the challenge box (env HP_HOST/HP_STATE/HP_LABEL/HP_TAG, own timer)
+STATE = os.environ.get("HP_STATE", "/opt/lab/honeypot-alerts.json")
+LABEL = os.environ.get("HP_LABEL", "Honeypot")
+TAG = os.environ.get("HP_TAG", "")
 OUT = "/opt/lab/app/outbox"
 SSH = ["ssh", "-T", "-i", "/opt/lab/.ssh/honeypot_digest", "-p", "22022", "-o", "ConnectTimeout=20",
-       "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "ubuntu@203.0.113.10"]
+       "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "ubuntu@" + os.environ.get("HP_HOST", "192.0.2.10")]
 MAX_PER_HOUR = 6  # alert messages; beyond that events wait for the next hour
 # router-CLI words Mirai-style bots send on every login; they always fail in a Linux shell
 NOISE = {"", "enable", "system", "shell", "linuxshell", "sh", "start", "config", "terminal", "ping", "development"}
@@ -89,13 +92,13 @@ if not ok:
     st["fails"] = st.get("fails", 0) + 1
     if st["fails"] == DOWN_AFTER and MODE != "off":
         fn = f"{OUT}/honeypot-alert-{int(now)}.txt"
-        open(fn + ".tmp", "w").write("🍯 **Honeypot unreachable** for 30 min (Cowrie VM down, or its SSH key/port changed). "
+        open(fn + ".tmp", "w").write("🍯 **" + LABEL + " unreachable** for 30 min (Cowrie VM down, or its SSH key/port changed). "
                                      "Ask Claude to check it."); os.replace(fn + ".tmp", fn)
     json.dump(st, open(STATE + ".tmp", "w")); os.replace(STATE + ".tmp", STATE)
     raise SystemExit
 if st.get("fails", 0) >= DOWN_AFTER and MODE != "off":
     fn = f"{OUT}/honeypot-alert-{int(now)}.txt"
-    open(fn + ".tmp", "w").write("🍯 Honeypot reachable again."); os.replace(fn + ".tmp", fn)
+    open(fn + ".tmp", "w").write("🍯 " + LABEL + " reachable again."); os.replace(fn + ".tmp", fn)
 st["fails"] = 0
 raw = []
 for line in r.stdout.splitlines():
@@ -110,14 +113,14 @@ def save():
 
 
 def send(msg, name="honeypot-alert"):
-    fn = f"{OUT}/{name}-{int(now)}.txt"
+    fn = f"{OUT}/{name}{TAG}-{int(now)}.txt"  # visitorlog keeps its honeypot-visitorlog prefix (kept out of the alert bot)
     open(fn + ".tmp", "w", encoding="utf-8").write(msg[:1900]); os.replace(fn + ".tmp", fn)
     st["sent"].append(now)
 
 
 if not raw:
     if not CAPPED and MODE != "off" and (summ := muted_summary()):  # just unmuted, nothing new: still say what was missed
-        send("🍯 **Honeypot alert**\n" + summ); save()
+        send("🍯 **" + LABEL + " alert**\n" + summ); save()
     raise SystemExit
 
 ev = []
@@ -275,7 +278,7 @@ if tr:
     STAGE = {1: "read the readme note (step 1 of 3, /var/tmp/.notes/README)",
              2: "found the hidden folder (step 2 of 3, /opt/.cache/.hi)",
              3: "touched the visitorlog (step 3 of 3, /tmp/.visitorlog)"}
-    out, botty = ["📬 **Honeypot visitorlog**"], False
+    out, botty = ["📬 **" + LABEL + " visitorlog**"], False
     for e in sorted(tr, key=lambda e: e["ts"]):
         isbot, guess = who(e)
         botty |= bool(isbot)
@@ -289,7 +292,7 @@ if tr:
     send("\n".join(out), "honeypot-visitorlog")
 if not ev:
     if summ:
-        send("🍯 **Honeypot alert**\n" + summ)
+        send("🍯 **" + LABEL + " alert**\n" + summ)
     save(); raise SystemExit
 
 HEADS = [("session", "🧑 someone is TYPING by hand"), ("download", "⬇️ caught a NEW malware sample"), ("upload", "⬆️ uploaded a file"),
@@ -353,6 +356,6 @@ if hosts:
     foot.append("blocked on your Pi-hole: " + ", ".join(defang(h) for h in sorted(hosts)))
 if MODE == "malware":
     foot.append("alerts are on malware-only (probes/unknown commands muted): `clawd honeypot on` for everything")
-msg = "🍯 **Honeypot alert**\n" + (summ + "\n" if summ else "") + "\n".join(lines) + "".join(f"\n_({f})_" for f in foot)
+msg = "🍯 **" + LABEL + " alert**\n" + (summ + "\n" if summ else "") + "\n".join(lines) + "".join(f"\n_({f})_" for f in foot)
 send(msg)
 save()

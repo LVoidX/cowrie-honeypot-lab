@@ -668,7 +668,7 @@ class ProcDyn:
             from cowrie.commands import dfmount as dm
             rows = {r[1]: r for r in dm._table(user if isinstance(user, dict) else {})}
             txt = dm.VIRT.format(o_dev=rows["/dev"][6], o_run=rows["/run"][6], o_root=rows["/"][6])
-            for tgt in ("/boot/efi", "/srv/backup"):
+            for tgt in getattr(dm, "REAL_MOUNTS", ("/boot/efi", "/srv/backup")):
                 r = rows[tgt]
                 txt += f"{r[0]} on {tgt} type {r[2]} ({r[6]}{',errors=remount-ro' if r[2] == 'ext4' and 'errors' not in r[6] else ''})\\n"
             ru = [r for t, r in rows.items() if t.startswith("/run/user/")][0]
@@ -947,11 +947,13 @@ def _mountinfo(self, user) -> bytes:
         ids[tgt] = mid
         parent = 1 if tgt == "/" else max((ids[k] for k in ids if k != tgt and (tgt.startswith(k.rstrip("/") + "/"))),
                                           default=22)
-        ma, mi = dm.devno(tgt) if tgt in dm.DEVNO or tgt.startswith("/run/user/") else (0, 30 + mid % 20)
+        bind = getattr(dm, "BIND", {})
+        ma, mi = dm.devno(tgt) if tgt in dm.DEVNO or tgt in bind or tgt.startswith("/run/user/") else (0, 30 + mid % 20)
         vfs = ",".join(o for o in opts.split(",") if o in ("rw", "ro", "nosuid", "nodev", "noexec", "relatime", "noatime"))
         sup = ",".join(o for o in opts.split(",") if o not in ("rw", "ro", "nosuid", "nodev", "noexec", "relatime", "noatime"))
         shared = f"shared:{mid - 21}" if not tgt.startswith("/sys/kernel") else f"shared:{mid - 10}"
-        out.append(f"{mid} {parent} {ma}:{mi} / {tgt} {vfs} {shared} - {typ} {src} {'rw' + (',' + sup if sup else '')}")
+        root = tgt if tgt in bind else "/"
+        out.append(f"{mid} {parent} {ma}:{mi} {root} {tgt} {vfs} {shared} - {typ} {src} {'rw' + (',' + sup if sup else '')}")
     return ("\n".join(out) + "\n").encode()
 
 

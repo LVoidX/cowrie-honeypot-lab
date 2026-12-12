@@ -243,3 +243,226 @@ verified live with the sweep's exact commands, 0 Tracebacks outside restarts.
   only); a program that only prints constant text prints it with its exit code, other x86 programs exit 0 silently,
   foreign architectures keep "Exec format error". Nothing is ever executed. Both of the bot's variants now print
   "Hello, world!".
+
+## Round 13: SSH layer + public scanners (2026-12-10/11 night, in progress: sweep #11 + Gemini notes still to triage)
+- Public-checker pass (nmap -sV, ssh-audit, netcat probes from a Debian 12 container with real openssh 9.2p1-2+deb12u10
+  as the reference). nmap was already fooled by the banner; ssh-audit was not: Cowrie/Twisted's KEXINIT lists looked
+  nothing like OpenSSH 9.2 (mlkem, sha1, cbc/3des/cast, hmac-md5, ssh-rsa, zlib order, ext-info-s).
+- r13_sshkex.py: KEXINIT = OpenSSH 9.2p1 Debian 12 exactly (sntrup761x25519 in pure Python, curve25519, ecdh, gex,
+  group14/16/18, strict kex with sequence resets, kex-mismatch silent close, EXT_INFO server-sig-algs as 9.2 sends
+  them, fast short-exponent DH for 8192-bit GEX). No pre-auth banner any more (Debian's sshd_config has no Banner;
+  Cowrie sent /etc/issue.net). "Invalid SSH identification string." / "Protocol major versions differ." end in \r\n.
+- r13_sshcipher.py: chacha20-poly1305, aes-gcm, all -etm MACs, umac-64/128 (pure Python, RFC 4418 vectors), zlib
+  streams restart at each post-auth rekey (fixes a rekey+compression crash). Result: ssh-audit kex/key/enc/mac and the
+  HASSH-server (425d29fe...) are identical to the real sshd.
+- 13b (found while checking "junk to port 22 gets no answer"): not an SSH bug, Cowrie was FROZEN. A telnet bot opening
+  ~6 sessions at a time (~4 connections/s) kept the single Twisted thread busy for 4+ minutes; nobody got a banner,
+  ListenOverflows climbed to 6700. Stack samples showed: every login deep-copied the 36k-node fake filesystem (0.69 s
+  CPU each on the E2.1.Micro) and re-walked honeyfs/; Visit/_foreign and login_pid_at were O(n^2) over a bot's
+  thousands of logins; the same long bot lines were Earley-parsed again and again. r13_perf.py: base tree pickled once
+  (pickle.loads ~0.12 s), the post-honeyfs tree cached after 3 self-checked identical walks, burst followers and
+  login_pid_at via one sorted index (randomised equivalence tests: 0 mismatches), LRU of parse trees (deep-copied out).
+  Under the same bot load: banner median 0.2-0.5 s, max ~2 s.
+- 13c (sweep-11 session dropped during `find / -iname '*cowrie*'`): find walked the whole fake tree in ONE reactor call,
+  ~30 s CPU live, so every other connection stalled (2/20 banner probes >20 s) and the auditor's client gave up. The
+  walk is now a generator run in 40 ms slices (same order/output/-exec/rc, Ctrl-C works); during a `find /` banners
+  stay <9 s. Also fixed: `-quit` let later actions run (`-quit -print` printed; real find prints nothing).
+- r13_watch.py + hp-alive.sh/.timer: SIGUSR1 dumps all Python stacks to var/log/cowrie/hang-stacks.txt; every minute
+  hp-alive checks for the SSH banner on 127.0.0.1:2222 (15 s), two misses in a row = dump stacks + restart cowrie
+  (/var/lib/hpwd/hangs.log).
+- Left as they are (realism vs catches, the owner's call): telnet on 23. RSA host key stays 2048-bit (3072 would change
+  the fingerprint). The endlessh tarpit on 2022 was kept at first, then removed (13e).
+- 13d (2026-12-11, host move): the honeypot now runs on an Ampere A1.Flex VM `honeypot-a1` (1 OCPU / 6 GB, aarch64,
+  still Always Free) instead of the E2.1.Micro. The fake hardware stays x86 (AMD EPYC, kernel 6.1.0-46-amd64), so
+  round 12's "the E2.1.Micro it really is" is now only the persona. New private IP 10.0.3.81 replaces the old one in
+  persona/fileident/r12_network/r8cmds. Old Micro VM: terminated 2026-12-11 together with its boot volume, after a file-by-file check that honeypot-a1 has
+  every patch, config, key, script, download, tty log and log of it.
+- 13e (2026-12-11): endlessh removed.
+- 13f (2026-12-11) egress consistency (r13_egress.py + nc in r12_packages.py): the security list only lets TCP 80/443
+  out, so curl/wget/nc to any other port, or to private/reserved IPv4 (not 169.254.169.254 metadata, not localhost/own
+  IPs), now act like a silently dropped SYN: kernel timeout ~127-131 s, or the tool's own limit. Wording = Debian 12
+  ground truth:
+  curl `(7) Failed to connect to H port P after N ms: Couldn't connect to server` (kernel timeout), `(28) Connection
+  timed out after N milliseconds` (-m), `(28) Failed to connect ... Timeout was reached` (--connect-timeout), verbose
+  `*   Trying` + `* ipv4 connect timeout after Nms, move on!`; -s without -S is silent; unresolvable host = (6).
+  wget: `Connecting to H:P... failed: Connection timed out.`, then Retrying / Giving up, rc 4, default 20 tries,
+  -T/-t/-q honoured.
+  nc: `nc: connect to H port P (tcp) timed out: Operation now in progress` with -w, else `nc: connect to H port P (tcp)
+  failed: Connection timed out`, rc 1.
+  Before: nc said "Connection refused", curl to :8080 returned empty with rc 0. Dropped on purpose: an apt proxy (real
+  80/443 egress exists, so curl/wget really reach the internet there; a fake apt would be inconsistent).
+- 13g (2026-12-11, LIVE since 2026-12-11) noexec (r13_noexec.py + r13_fstab.py, changes in dfmount.py,
+  proc_dynamic.py, sysextra.py, build_fs.py): the fake fstab self-bind-mounts /home, /tmp, /var/tmp with
+  `bind,nosuid,nodev,noexec` and remounts /dev/shm noexec (comment "hardening (lynis)", mark 2025-03-18).
+  Shown the same in mount, findmnt, /proc/mounts, /proc/self/mountinfo (bind root field = the dir), df (bind rows
+  hidden like GNU df; `df /tmp` shows /tmp), lsblk MOUNTPOINTS (sda1 lists /var/tmp /tmp /home /), systemd units
+  home.mount/tmp.mount/var-tmp.mount/dev-shm.mount (generated) and boot journal "Mounted ..." lines.
+  Exec agrees: ./x or a PATH hit on those mounts -> `-bash: ./x: Permission denied` rc 126 (scripts too);
+  `sudo /tmp/x` -> `sudo: unable to execute /tmp/x: Permission denied`; `test -x` false; `bash x.sh` / `python3 x.py`
+  still work; a symlink in /tmp to /usr/bin/ls runs.
+  r13_fstab.py patches the honeyfs fstab text + pickle size at deploy time, as user cowrie (never root: the pickle is
+  cowrie-writable). Why: the 12b "Hello, world!" ELF visitor, and noexec is standard hardening on a backup box.
+  Unknown x86 ELFs elsewhere (e.g. /usr/local/bin via sudo) still go through r12_elf (constant printers print, the
+  rest exit 0 silently).
+
+## Round 14: blind audit #15 (2026-12-11 night, verdict "emulated, 88%"; was 93% in #9)
+- 14a inodes (r14_inodes.py): new files got crc32(path) inode numbers (random jumps, 1011731 next to 1589737).
+  Now ext4-like: block group from the parent dir's inode, then sequential (touch a b c -> n, n+1, n+2), with a
+  15-minute drift so a later run doesn't reuse numbers. `>` on an existing file and mv keep the inode, rm + recreate
+  reuses the slot, a hard link shares the inode and both show nlink 2 (ls -li, stat %h, find %n, python st_nlink),
+  rm of one drops it to 1. Files persist.py restores for a returning IP get sequential numbers too (they had crc ones).
+  Gap: hard-link nodes don't share content after a write; numbers differ after a cowrie restart.
+- 14b PATH (r14_pathfix.py): bare sbin names (reboot, iptables, sysctl ...) ran for mark although /usr/sbin isn't in
+  his PATH (cowrie returned any known command name before checking PATH). Now `-bash: reboot: command not found` rc
+  127 unless the name is in a bin dir or reachable via $PATH; root and full paths unchanged.
+- 14c systemd-sysv: /usr/sbin/{init,halt,poweroff,reboot,runlevel,shutdown,telinit} are symlinks (init ->
+  /lib/systemd/systemd, rest -> /bin/systemctl) and behave like systemd 252: --help texts, non-root "Call to Reboot
+  failed: Interactive authentication required." / shutdown "Failed to set wall message ..." rc 1, `shutdown --show`,
+  `+N`/`HH:MM` with wall broadcast + "Shutdown scheduled for ...", `-c`, `runlevel` "N 5", `telinit` errors,
+  `init --version`. Root reboot/poweroff/halt/shutdown now drop the connection. Replaces stock shutdown.py (SysVinit text).
+- 14d /sys/class/net/eth0/* attributes were empty (r12 moved the NIC to virtio0, the honeyfs files stayed under the
+  old virtio1 path): served from honeyfs again; address/mtu/operstate/... match `ip -d link`.
+- 14e /proc semantics (r14_proc.py, agent lab 8): `ls -la /proc` total 4 (was 137438937112), stray `.reset` file gone,
+  procfs sizes 0 / Blocks 0 / IO Block 1024 / Birth -, /proc/filesystems (30 lines), daemon + kthread pid dirs built
+  like session ones (56 entries; cgroup, limits, mounts, mountinfo, fd that agree with ss -p and mount), ptrace-protected
+  files and fd/ Permission denied for other users' processes, `ls /proc` 0.30 s -> 0.02 s.
+
+- 14f disk tools (r14_disktools.py, dfmount.py): fdisk/parted/dumpe2fs/blkid agree with df and /proc/partitions.
+- 14g dpkg order + fill (r14_dpkgfill.py + .json.gz, agent lab 7): `dpkg -L` lists in real order (systemd-sysv ends
+  with telinit), files listed by dpkg but missing on disk now exist (man pages, zstd works, parted -l as root);
+  `dpkg -L systemd-sysv | xargs ls -d` all OK.
+- 14h sudo/su $0 (r14_pathfix.py): `sudo -s` -> $0 /bin/bash but errors say "bash:", `sudo su` -> $0 bash + "exit",
+  `su -` -> -bash + "logout" (as ref12).
+- 14i xargs redirects (r14_pathfix.py): `xargs ... >/dev/null`, `> file`, `2>/dev/null` were ignored (xargs queues
+  statements; the fd table is now swapped around them and restored).
+- 14j cron/sudoers/root key (r14_cron.py, deploy-time, runs as cowrie): group crontab (104) in group/gshadow,
+  /etc/sudoers 0440 root:root (mark: Permission denied), /usr/bin/crontab 2755 root:crontab, spool 1730;
+  /root/.ssh/authorized_keys with the bastion-01 key whose fingerprint matches the "Accepted publickey for root"
+  journal lines (audit #16 asked why root key logins work without a key file).
+- 14k timestamps (r14_times.py): full GNU touch 9.1 (-d/-t/-r/-a/-m/-c, @epoch, error texts); chmod/chown/mv bump
+  ctime, mv bumps both parent dirs; cp = now, cp -p/-a keep a/m; runtime times on a 4 ms tick with fixed ns phase;
+  dpkg-owned files have .000000000 ns; stat %w = birth.
+- 14l session killers (r14_crash.py, agent lab 8): mv/cp into itself (Traceback + lost entry), python UDP "my IP"
+  one-liner hang, `python3 -m http.server --help/bad args`, trap handlers + `kill -USR1 $$` (closed the session),
+  `trap -p`, EXIT traps, timeout -s KILL/--preserve-status/-k exit codes, hostname -I = kippoIP.
+- 14m bash syntax (r14_bash.py + hh_shell/r8cmds/shellbits/glob_expand, agent lab 9): `$((1<<2))` no longer opens a
+  here-doc, history expansion (!!, !$, ^a^b, :s, event not found), extglob in globs/[[ ]]/case/${v##+(a)}, $RANDOM
+  with bash's real generator, set -x / bash -x traces, sparse arrays + ${!a[@]}, read -ra with IFS, FUNCNAME.
+  glob_expand.py upgrades an already-patched bashparse.py in place.
+
+## Round 15: unprimed blind audit #16 (2026-12-11 ~03:00, verdict 70% emulated / 10% honeypot / 20% real)
+Its top reasons and fixes:
+- Its own earlier sudo commands showed in the journal (my probes 00:54-02:45): hp-reset-own's cutoff hid logins but
+  not sysextra's per-IP "j" sudo lines -> sysextra skips those older than var/lib/cowrie/own-cutoff (verified live).
+- Root key logins without authorized_keys -> 14j.
+- stat %b / st_blocks 0 and du 12K for a 502 MB borg segment: r14_proc replaced procdyn._node, so EVERY dynamic node
+  (borg segments, /run, /var) became a procfs PNode with 0 blocks. Now only nodes built while resolving /proc or /sys
+  are PNodes; sysfs gets 0 blocks, dirs size 0, attribute files 4096 (ref12), ls total 0.
+- `ps -eo user:12,...` "unknown user-defined format specifier" and `--sort=lstart` unsupported -> fmtcmds: `key:W`
+  widths (user names truncated with +), lstart/bsdstart sort keys, STARTED header right-aligned.
+- mark's history never grew (40 admin logins in `last`, 0 history lines): r14_histgrow.py adds each finished admin
+  session's lines at login (its journal sudo runs + a few ordinary checks, deterministic per session, since the boot),
+  image setup lines first, the visitor's own lines last, mtime = last admin logout.
+- Unexplained admin sources 10.0.3.22 / 10.9.0.6: ADMIN_HOSTS (fmtcmds + sysextra) = bastion-01 only.
+- "Root key logins start exactly at 23:20" = the hard 4 h window for other visitors in r12_sessions._foreign: now
+  12 h with an age fade (p = 0.55*e^(-age/3h) before the viewer's first login, all of them during its visits).
+- r14_exec.py (agent lab 5): copied/renamed binaries run their emulation, #! dispatch (python/perl/awk; missing
+  interpreter = "cannot execute: required file not found" rc 127 as bash 5.2), sparse files, per-session df/IUsed,
+  du --inodes. r14_times cp -p/-a now takes a/m from the SOURCE path (dpkg files keep .000000000).
+- Still open: story "too tidy"; the bastion root-login rate follows real bot traffic (design choice, ask the owner).
+
+## Round 16: unprimed blind audit #17 (2026-12-11 ~05:00, verdict ~90% emulated/staged) + hunt 1211-a leftovers
+#16's tells did not recur; #17 dug deeper. Fixed (agents in labs 3/4/5/7/8, merged + deployed 12-11 evening):
+- cloud-init logs identical to the ms across 4 boots + old VM IP 10.0.3.158: persona _IP pinned to 10.0.3.81,
+  deterministic per-boot jitter; regenerated live in place (honeyfs + pickle size).
+- r15_binfiles: every size-only binary/library read as Cowrie's 336-byte stub (aws: stat 6.5 MB, read 336 B) ->
+  deterministic full-size x86-64 ELFs (real NEEDED/SONAME, PyInstaller layout for aws), ldd from DT_NEEDED,
+  md5sums match reads; aws tells the offsite.log story (key valid, S3 AccessDenied), real endpoint forms;
+  wrappers (timeout/nice/env/sh -c) inherit sudo's identity.
+- r15_sampledata: "Anna Voorbeeld"/studentportal.local/factuur-voorbeeld -> 1 MB PostgreSQL 15 dump (fits sql01's
+  borg contents) of a fictional Dutch school, WordPress-style upload names (byte totals unchanged).
+- r15_sysstate: /proc/modules = lsmod, find uses the same dynamic mtimes as stat, per-boot daemon PIDs, one sshd
+  boot timeline (ps/systemctl/journal/systemd-analyze), systemctl show props, apt lists dates, lsof from /proc fds.
+- r15_coreutils: GNU sort (-h/-V/keys), sed -i permission errors + GNU addresses, gzip header/-v, sha*sum -c,
+  mawk details, help -d/-s, pathchk, os.link in python.
+- r15_pyperl: perl -pi/-ne, $], fork/wait, signals, opendir/stat/glob, List::Util, perl-base module list; python
+  fork, multiprocessing.Pool, os.pipe/fds, asyncio, ssl.OPENSSL_VERSION, -m platform/site.
+
+## Round 17: hunt-1211-b + blind audit #18 (2026-12-11 evening, deployed live 0 Tracebacks)
+Audit #18 (unprimed) scored "<5% emulated shell" (was ~90% in #17) but ~80% "staged": tells moved from the shell to the data.
+- r16_authshell: su checks passwords (userdb; borg/system users always fail, 2-3 s delay, journal lines), chown/chgrp obey
+  permissions, bash test/[ parser errors, PATH lookup, ~15 usage texts (ping, dpkg, curl, ssh, crontab -u, mktemp, ss...).
+- r16_pkgstate (+ .json.gz): coherent dpkg db (306 pkgs, deps closed, netbase /etc/services etc., initramfs-tools,
+  grub-efi only, no console-setup units), getent/python netdb, apt periodic/logrotate status/man cache follow the timers,
+  apt policy mirror+file sources. Open: ~45 packages lag bookworm-security.
+- r16_filecontent (+ .json.gz): real kernel config/modules.*, 4022 .ko nodes, file vmlinuz/ko/initrd, typed text instead
+  of word salad, real copyright/python sources, tmpfs ls total 0, ip -j/-p JSON, openssl x509/enc/speed/genrsa.
+- r16_pyshell: python decimal/fractions/statistics/Counter/csv/sqlite3 (authorizer, in-memory)/ipaddress/yaml/apt,
+  grep -r /usr 14 s -> 5 s, CPU limit slows instead of dropping SSH, Tab on commands/$VARS, Ctrl-W, vi ESC in one packet.
+- r16_times: independent per-file ns, causal births (lastlog/wtmp/btmp/journal/offsite/rsyncd), wtmp.1 history since
+  2025-03-17, btmp split at logrotate, irregular rsyncd/offsite logs (missed nights, resets, timeouts, retries), debugfs.
+  Merge fix: lastlog m/c a few dozen us after wtmp (sshd login_write order) instead of the same ns.
+
+## Round 18: blind audit #19 (2026-12-11 night, deployed live 0 Tracebacks)
+#19 (unprimed): ~80% "emulated or staged" via low-level proofs. Fixes:
+- r17_lowlevel: virtio-serial qemu-ga channel (/dev/vport2p1 247:1, sysfs, /proc/devices, device units, udevadm), lsof
+  CHR/BLK rows with real dev numbers + mount devices, debugfs mountpoints empty, real hashed known_hosts (HMAC-SHA1,
+  ssh-keygen -F/-R), crontab uses the sudo identity, no fd to a missing path.
+- r17_history: per-boot "Startup finished" timings, a cloud-init block per wtmp boot (8), package file/dir dates =
+  dpkg/apt install records (8534 files, ~950 dirs), irregular borg client pushes + offsite durations, out-of-scope dir date.
+- Harness: watch.py runs the auditor in a<n>/work (only run.py), since #19 noticed PROMPT-USED.txt/stream.jsonl.
+- Open: locales/libc-l10n/libsystemd-shared upgrades missing from dpkg.log/history.log.
+
+## Round 19: blind audit #20 (2026-12-11 night, deployed live 0 Tracebacks)
+#20: 85% staged (65% "real VM prepared" / 35% "partly emulated"), 15% honeypot. Fixes:
+- r18_times: ls (all formats, -t sort) and find (-mtime/-newer/-newerXY/-ls) use stat's time model (plain ls showed a
+  different mtime); dpkg-unpacked files born at unpack (ms before install ctime); wtmp holds mark's October logins
+  (vacation shortened to 10-08..10-18); mark sudo sessions behind backup-db.sql (10-29) and README (11-03);
+  irregular offsite/compact logs (late pushes, lock timeouts, manual reruns).
+- r18_hw: brute-force sources from 13 providers' prefixes with repeat offenders (no IPv6: box has no global v6);
+  OVMF firmware (box is UEFI) + DMI/hostnamectl/dmesg/efivarfs/ds-identify consistent, chassis_asset_tag OracleCloud.com.
+
+## Round 20: blind audit #21 + the owner's OK on foreign logins (2026-12-11 night, deployed live 0 Tracebacks)
+#21: 60% built scenario, 15% emulated, 10% honeypot, 15% genuine production.
+- r19_journal: one journald seqnum counter (unique, contiguous with archive names), per-file seqnum ids, real
+  __CURSOR (s/i/b/m/t/x), trusted fields, -o export/json/json-pretty, --cursor/--after-cursor/--show-cursor, --header.
+  Structured output capped at the newest 12,000 entries (memory). Wraps sysextra.mgr_flags ("gone" end after restart).
+- r19_pids: one pid clock pid(t) for journal/auth lines, sessions ($$, ps), kworkers, ns_last_pid, loadavg; earlier
+  boots own counters. locales/libc-l10n/libsystemd-shared upgrade lines; real /usr/share/i18n/SUPPORTED, locale.gen.
+- r19_foreign (OWNER APPROVED 12-11): other visitors' successful logins appear only as failed brute-force attempts
+  (journal Failed password/[preauth], btmp/lastb, r18 provider source IPs); no wtmp/utmp/w/who/ps/loginctl/pts/lastlog
+  traces. The viewer's own sessions show normally. Real capture/alerts/dashboard unaffected.
+
+## Round 21: blind audit #22 (2026-12-11 late, deployed live 0 Tracebacks)
+#22: "very probably a real Linux VM, not an emulated shell or simple honeypot (~80%)", staged scenario 65-70%.
+- r19_foreign update: other visitors' logins as a real non-root account (mark, borg, ...) show as a root guess or an
+  invalid common username, never naming the account; noise username list no longer holds real accounts.
+- r20_retention: journald defaults explain the 10-26 start (/var/log/journal made 09-15 in a mark session + history line);
+  dpkg/apt history/term logs cover Dec 2025..Nov 2026 (12.14/12.15 point releases added); 6 months of u-u logs.
+- r20_trail (OWNER 12-11: "make it easy to find until someone finds it"): mark's history holds every admin session since
+  2026-10-01 incl. the backup-db.sql cp, mkdir/cp README and the reboot. Once a non-own IP writes to /tmp/.visitorlog
+  (cowrie.json scan, 1/min) the marker var/lib/cowrie/visitorlog-found hides the .old lines again.
+  Re-open: delete the marker and restart cowrie.
+- r20_storage: random-looking fs UUIDs everywhere; borg hashindex-shaped index sizes, msgpack hints/integrity;
+  borg check = --repository-only --max-duration 900 weekly slices; ~17 irregular client nights; weekly prunes.
+
+## Round 22 (2026-12-12): r21 live + fixes from audits #24 (unprimed) / #25 (explicit)
+Live on 12-11/12: r21_history (human-like mark history, sftp arrivals), r21_storage (check/compaction/offsite rates, fixes
+r20_storage double wrap), r21_monitor (+r21_monitor.json.gz: prometheus-node-exporter 1.5.0 on :9100 scraped by mon-01,
+msmtp-mta relay to smtp01, textfile metrics, msmtp.log).
+Audits: #24 unprimed -> real VM 90-95%, genuine production 40-45% (numbers don't add up, too neat). #25 explicit ->
+honeypot ~95% in 15.9 min from the execution layer (bash namerefs/printf, python ctypes/sockets, perl syscall, kallsyms).
+New modules (live 12-12 ~00:50, order after r21_monitor):
+- r22_bash: namerefs (declare/local -n, +n, ${!ref}, -R), printf %(fmt)T and -v checks, BASH_ALIASES/BASH_CMDS,
+  bash-5.2 syntax-error wording (65/70 cases identical to debian:12). Open: declare -f/type f print ':' bodies.
+- r22_python: CPython 3.11-like ctypes arrays, sys.modules, __subclasses__ (escapes run fake cmds only), realistic timing,
+  timeit; crypt/openssl passwd verify the fake shadow hashes for the passwords su/sudo accept; python sockets share
+  the bash /dev/tcp allow/refuse/drop decision (banner on 22, timeouts honoured, no real egress); perl syscall().
+- r22_proc (+r22_kallsyms.gz): per-read meminfo in 4 kB pages consistent with vmstat/free/zoneinfo/buddyinfo;
+  kallsyms 112k lines (zeros for non-root), slabinfo; ps thread rows (-L/-T/-m/H) + /proc/<pid>/task; noexec /home,/tmp
+  kept but `mount -o remount,exec` works per session; `last` rebuilt with realistic durations. Open: kallsyms from a
+  6.1.0-56 build; /sys/kernel/slab from host.
+- r22_storage: one byte model for ingest/prune/compact/df/du/offsite/check (681 GB 2025-06 -> 969 GB 2026-12, offsite
+  9-24 MB/s, check 31-44 MB/s, full rounds 8-13 weeks), varied client order, rare lock timeouts/checksum repairs, fewer
+  mark typos, "Invalid user Zomer2024" x6. Replaces r18/r21 offsite caches (keyed on full text).
+Prompts: out-of-scope line no longer names .hi (bak *.bak-1212). Audits #26/#27 started after deploy.

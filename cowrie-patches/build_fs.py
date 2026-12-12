@@ -267,6 +267,12 @@ UUID={UUID_EFI} /boot/efi vfat defaults 0 0
 
 # 2T data disk for the borg repos (mark 2025-03-18)
 UUID={UUID_BACKUP} /srv/backup ext4 defaults,noatime,nofail 0 2
+
+# hardening (lynis): nothing executes from where users can write (mark 2025-03-18)
+/home     /home     none   bind,nosuid,nodev,noexec 0 0
+/tmp      /tmp      none   bind,nosuid,nodev,noexec 0 0
+/var/tmp  /var/tmp  none   bind,nosuid,nodev,noexec 0 0
+tmpfs     /dev/shm  tmpfs  defaults,nosuid,nodev,noexec 0 0
 """, t=ADMIN + 1800)
 put("/etc/timezone", "Etc/UTC\n", t=IMAGE)
 put("/etc/shells", """# /etc/shells: valid login shells

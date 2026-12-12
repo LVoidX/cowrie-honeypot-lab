@@ -14,6 +14,11 @@ P = pathlib.Path("src/cowrie/shell/bashparse.py")
 MARK = "# lab realism patch: globbing"
 s = P.read_text()
 if MARK in s:
+    # r14 upgrade for boxes patched before extglob: an unquoted ( also sends the word to the glob expander
+    _o = 'for c in "*?[") for t, a in gparts):\n'
+    _n = 'for c in "*?[(") for t, a in gparts):  # r14: ( = extglob\n'
+    if _o in s:
+        P.write_text(s.replace(_o, _n)); print("upgraded (extglob)"); sys.exit(0)
     print("already patched"); sys.exit(0)
 
 
@@ -48,7 +53,7 @@ sub("            return [\"\".join(\" \" if piece is None else piece[0] for piec
     "        return self._split_fields(pieces)\n",
     "            return [\"\".join(\" \" if piece is None else piece[0] for piece in pieces)]\n"
     "        fields = self._split_fields(pieces)\n"
-    "        if len(fields) == 1 and any(a and any(c in t for c in \"*?[\") for t, a in gparts):\n"
+    "        if len(fields) == 1 and any(a and any(c in t for c in \"*?[(\") for t, a in gparts):  # r14: ( = extglob\n"
     "            try:\n"
     "                matches = self._glob_expand(gparts)\n"
     "            except Exception:  # never break a command line over this patch\n"

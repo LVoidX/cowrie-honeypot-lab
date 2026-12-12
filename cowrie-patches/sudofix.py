@@ -1300,6 +1300,8 @@ class Command_sudo(HoneyPotCommand):
         self.protocol.password_input = False
         if self.pp is not None:
             self.pp.argv0 = argv[0]
+            if (self.login or self.shell) and not self.cmd and not self.edit:  # r14: $0 like sudo: -i "-bash", -s "/bin/bash"
+                self.pp.argv0 = ("-" + argv[0]) if login else shell_path
             if self.stdin_pw and self.pw_lines:
                 self.pp.input_data = "\n".join(self.pw_lines).encode() + b"\n"
         ruser, self._hh_open = self._hh_open, None

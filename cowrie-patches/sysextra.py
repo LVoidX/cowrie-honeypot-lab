@@ -57,6 +57,7 @@ UNICODE = True  # Debian cloud images set LANG=C.UTF-8: systemd/lsblk draw with 
 
 # ---- block devices (coordinator spec): sda = cloud root disk, sdb = 2 TB backup disk -----------------
 # size in bytes; lsblk prints 2000398934016 as 1.8T, which matches df's "1.8T".
+BIND_MPS = {"sda1": ["/var/tmp", "/tmp", "/home", "/"]}  # r13: fstab self-bind mounts (noexec), newest first
 DISKS = [
     dict(name="sda", maj=8, min=0, size=53687091200, model="QEMU HARDDISK", parts=[
         dict(name="sda1", min=1, size=53551824896, fstype="ext4", fsver="1.0", label="", mount="/", avail="42G", use="8%"),
@@ -87,7 +88,7 @@ MOUNTS = [
      "rw,relatime,fd=30,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=13417"),
     ("/dev", "udev", "devtmpfs", "rw,nosuid,relatime,size=1995556k,nr_inodes=498889,mode=755,inode64"),
     ("/dev/pts", "devpts", "devpts", "rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000"),
-    ("/dev/shm", "tmpfs", "tmpfs", "rw,nosuid,nodev,inode64"),
+    ("/dev/shm", "tmpfs", "tmpfs", "rw,nosuid,nodev,noexec,inode64"),
     ("/dev/mqueue", "mqueue", "mqueue", "rw,nosuid,nodev,noexec,relatime"),
     ("/dev/hugepages", "hugetlbfs", "hugetlbfs", "rw,relatime,pagesize=2M"),
     ("/run", "tmpfs", "tmpfs", "rw,nosuid,nodev,noexec,relatime,size=405476k,mode=755,inode64"),
@@ -95,6 +96,9 @@ MOUNTS = [
     ("/boot/efi", "/dev/sda15", "vfat",
      "rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro"),
     ("/srv/backup", "/dev/sdb1", "ext4", "rw,noatime"),
+    ("/home", "/dev/sda1[/home]", "ext4", "rw,nosuid,nodev,noexec,relatime,discard,errors=remount-ro"),
+    ("/tmp", "/dev/sda1[/tmp]", "ext4", "rw,nosuid,nodev,noexec,relatime,discard,errors=remount-ro"),
+    ("/var/tmp", "/dev/sda1[/var/tmp]", "ext4", "rw,nosuid,nodev,noexec,relatime,discard,errors=remount-ro"),
     ("/run/user/{uid}", "tmpfs", "tmpfs",
      "rw,nosuid,nodev,relatime,size=405472k,nr_inodes=101368,mode=700{ug},inode64"),
 ]
@@ -270,6 +274,8 @@ for _n, _d in [("dbus.socket", "D-Bus System Message Bus Socket"), ("systemd-ini
        preset="-" if _n != "systemd-networkd.socket" else "enabled", path=_SYS + _n)
 for _n, _d, _src in [("-.mount", "Root Mount", "/dev/sda1"), ("boot-efi.mount", "/boot/efi", "/dev/sda15"),
                      ("srv-backup.mount", "/srv/backup", "/dev/sdb1"),
+                     ("home.mount", "/home", "/home"), ("tmp.mount", "/tmp", "/tmp"),
+                     ("var-tmp.mount", "/var/tmp", "/var/tmp"), ("dev-shm.mount", "/dev/shm", "tmpfs"),
                      ("dev-hugepages.mount", "Huge Pages File System", "hugetlbfs"),
                      ("dev-mqueue.mount", "POSIX Message Queue File System", "mqueue"),
                      ("sys-fs-fuse-connections.mount", "FUSE Control File System", "fusectl"),
@@ -278,9 +284,9 @@ for _n, _d, _src in [("-.mount", "Root Mount", "/dev/sda1"), ("boot-efi.mount", 
                      ("sys-kernel-tracing.mount", "Kernel Trace File System", "tracefs"),
                      ("proc-sys-fs-binfmt_misc.mount", "Arbitrary Executable File Formats File System", "systemd-1"),
                      ("run-user-{uid}.mount", "/run/user/{uid}", "tmpfs")]:
-    _u(_n, _d, at=2, enabled="generated" if _n in ("-.mount", "boot-efi.mount", "srv-backup.mount") else "static",
-       path={"-.mount": "/run/systemd/generator/-.mount", "boot-efi.mount": "/run/systemd/generator/boot-efi.mount",
-             "srv-backup.mount": "/run/systemd/generator/srv-backup.mount"}.get(_n, _SYS + _n), what=_src,
+    _gen = ("-.mount", "boot-efi.mount", "srv-backup.mount", "home.mount", "tmp.mount", "var-tmp.mount", "dev-shm.mount")
+    _u(_n, _d, at=2, enabled="generated" if _n in _gen else "static",
+       path=("/run/systemd/generator/" + _n) if _n in _gen else _SYS + _n, what=_src,
        dynamic="uid" if "{uid}" in _n else None)
 for _n, _d in [("basic.target", "Basic System"), ("cryptsetup.target", "Local Encrypted Volumes"),
                ("getty.target", "Login Prompts"), ("local-fs-pre.target", "Preparation for Local File Systems"),
@@ -680,7 +686,7 @@ def _ed_fp(seed: str) -> str:
 
 
 PHIL_FP = _ed_fp("mark@ws-mja")  # ~mark/.ssh/authorized_keys
-ADMIN_HOSTS = ["10.0.3.14", "10.0.3.14", "10.0.3.14", "10.0.3.22", "10.9.0.6", "10.9.0.6"]
+ADMIN_HOSTS = ["10.0.3.14"] * 6  # r15 (audit #16): admins come in through bastion-01 only (/etc/hosts); 10.0.3.22 / 10.9.0.6 were unexplained
 # (client, ip, minute after 00:00 UTC its nightly `borg create` connects, duration range s, GB sent range)
 # kernel ring buffer of every boot = `dmesg` (realism/dmesg.txt is generated from this list) = `journalctl -k`
 # (round 8: dmesg said i440FX, another root UUID, sd 0:0:0:0 and an ens3 rename; the journal said Q35 and 2:0:0:0)
@@ -972,6 +978,9 @@ class History:
         add(b + 3.2, "systemd", 1, f"Hostname set to <{self.host}>.")
         add(b + 3.9, "systemd", 1, "Queued start job for default target multi-user.target.")
         add(b + 4.2, "systemd-journald", 187, "Journal started", "systemd-journald.service")
+        for _dt, _u, _d in ((4.6, "dev-shm.mount", "/dev/shm"), (4.7, "home.mount", "/home"), (4.7, "tmp.mount", "/tmp"),
+                            (4.8, "var-tmp.mount", "/var/tmp")):
+            add(b + _dt, "systemd", 1, f"Mounted {_u} - {_d}.", _u)
         add(b + 5.4, "systemd", 1, "Mounted srv-backup.mount - /srv/backup.", "srv-backup.mount")
         for u in UNITS:
             if u["kind"] == "service" and u.get("pid") and not u.get("dynamic"):
@@ -1877,6 +1886,18 @@ def _scan_file(path, ino, off, polite):
 reactor.callLater(3, scan_logins)  # warm the login index in the background after a restart
 
 
+def _own_cutoff(proto) -> float:
+    """var/lib/cowrie/own-cutoff (hp-reset-own) for our own IPs (NOISE_SKIP), else 0."""
+    ip = str(getattr(proto, "realClientIP", None) or getattr(proto, "clientIP", None) or "127.0.0.1")
+    if not ip.startswith(NOISE_SKIP):
+        return 0.0
+    try:
+        with open(_os.path.join(CowrieConfig.get("honeypot", "state_path", fallback="var/lib/cowrie"), "own-cutoff")) as f:
+            return float(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0.0
+
+
 def _my_logins(proto, before: float):
     """This visitor's (same source IP) earlier successful logins of the running boot, oldest first:
     (start, end|None|'gone', user, ip, port, pty)."""
@@ -2187,7 +2208,10 @@ class Visit:
                 e = (e[0], e[1], sh(e[2])) + tuple(e[3:])
             lines.append(e)
         e0 = _pc_entry(self.proto, create=False)
+        _ocut = _own_cutoff(self.proto)  # r14: our own earlier test sessions' sudo lines go with their logins
         for t, ident, pid, msg, unit, prio in (e0["j"] if e0 else []):
+            if t < _ocut:
+                continue
             lines.append((t, ident, pid, msg, unit, False, prio, None))
         for e in extra:
             sk = e[7]
@@ -5106,6 +5130,16 @@ class Command_lsblk(Base):
             sib = [x for x in devs if x.get("parent") is d.get("parent")]
             last = sib and sib[-1] is d
             rows.append([self.cell(d, c, byt, not lst, last, paths) for c in cols])
+            mps = BIND_MPS.get(d.get("name", "")) if "MOUNTPOINTS" in cols else None
+            if mps:  # r13: util-linux 2.38 lists every mountpoint of the device (bind mounts), newest first
+                ci = cols.index("MOUNTPOINTS")
+                rows[-1][ci] = mps[0]
+                for mp in mps[1:]:
+                    r = [""] * len(cols)
+                    if "NAME" in cols and not lst and d.get("parent") is not None and not d.get("orphan"):
+                        r[cols.index("NAME")] = " " if last else ("│" if UNICODE else "|")
+                    r[ci] = mp
+                    rows.append(r)
         aligns = [self.COLS[c] for c in cols]
         if not noh:
             rows.insert(0, list(cols))
@@ -5126,7 +5160,7 @@ class Command_lsblk(Base):
                 if c == "ROTA":
                     v = True
                 if c == "MOUNTPOINTS":
-                    v = [v]
+                    v = list(BIND_MPS.get(d.get("name", ""), [v]))
                 o[k] = v
             return o
         out = []

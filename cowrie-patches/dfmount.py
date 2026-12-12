@@ -16,20 +16,34 @@ from cowrie.shell.command import HoneyPotCommand
 commands = {}
 
 K = 1024
-ROOT_RESERVED_K = 608746 * 4  # 5 % of sda1's 12174923 4K blocks (mke2fs -m 5)
-SRV_RESERVED_K = 24021558 * 4  # 5 % of sdb1's 480431169 4K blocks
+ROOT_RESERVED_K = (653708 + 4096) * 4  # r14: 5 % of sda1's 13074176 4K blocks (dumpe2fs) + ext4's 4096-cluster resv pool
+SRV_RESERVED_K = (24418919 + 4096) * 4  # r14: 5 % of sdb1's 488378390 4K blocks (dumpe2fs) + 4096-cluster resv pool
 ROOT_USED_K = 3524516  # / at boot (before journal / apt / log growth)
 # (source, target, fstype, size_k, used_k, options); avail = size - used (- reserve on ext4)
 FS = [
     ("udev", "/dev", "devtmpfs", 1995556, 0, "rw,nosuid,relatime,size=1995556k,nr_inodes=498889,mode=755,inode64"),
     ("tmpfs", "/run", "tmpfs", 405476, 548, "rw,nosuid,nodev,noexec,relatime,size=405476k,mode=755,inode64"),
     ("/dev/sda1", "/", "ext4", 48699692, ROOT_USED_K, "rw,relatime,discard,errors=remount-ro"),
-    ("tmpfs", "/dev/shm", "tmpfs", 2027360, 0, "rw,nosuid,nodev,inode64"),
+    ("tmpfs", "/dev/shm", "tmpfs", 2027360, 0, "rw,nosuid,nodev,noexec,inode64"),
     ("tmpfs", "/run/lock", "tmpfs", 5120, 0, "rw,nosuid,nodev,noexec,relatime,size=5120k,inode64"),
     ("/dev/sda15", "/boot/efi", "vfat", 126678, 11840, "rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro"),
     ("/dev/sdb1", "/srv/backup", "ext4", 1921724676, 1131481130, "rw,noatime"),  # = lsblk/findmnt in sysextra
+    # r13 hardening (fstab, mark 2025-03-18): no exec from the dirs a user can write; self-bind mounts of sda1
+    ("/dev/sda1", "/home", "ext4", 48699692, ROOT_USED_K, "rw,nosuid,nodev,noexec,relatime,discard,errors=remount-ro"),
+    ("/dev/sda1", "/tmp", "ext4", 48699692, ROOT_USED_K, "rw,nosuid,nodev,noexec,relatime,discard,errors=remount-ro"),
+    ("/dev/sda1", "/var/tmp", "ext4", 48699692, ROOT_USED_K, "rw,nosuid,nodev,noexec,relatime,discard,errors=remount-ro"),
     ("tmpfs", "/run/user/{uid}", "tmpfs", 405472, 0, "rw,nosuid,nodev,relatime,size=405472k,nr_inodes=101368,mode=700{uidopt},inode64"),
 ]
+# r13: bind mounts -> the file system they show (df dedups them, stat/statfs/devno/inodes = that fs)
+BIND = {"/home": "/", "/tmp": "/", "/var/tmp": "/"}
+NOEXEC = ("/home", "/tmp", "/var/tmp", "/dev/shm")
+REAL_MOUNTS = ("/boot/efi", "/srv/backup", "/home", "/tmp", "/var/tmp")  # mount / /proc/mounts order after VIRT
+
+
+def bind_base(target: str) -> str:
+    return BIND.get(target, target)
+
+
 # pseudo file systems in /proc/self/mountinfo order (index = position in the mount table, df -a / mount)
 PSEUDO = [(0, "sysfs", "/sys", "sysfs"), (0, "proc", "/proc", "proc"), (0, "devpts", "/dev/pts", "devpts"),
           (2, "securityfs", "/sys/kernel/security", "securityfs"), (4, "cgroup2", "/sys/fs/cgroup", "cgroup2"),
@@ -45,7 +59,7 @@ devpts on /dev/pts type devpts (rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmod
 tmpfs on /run type tmpfs ({o_run})
 /dev/sda1 on / type ext4 ({o_root})
 securityfs on /sys/kernel/security type securityfs (rw,nosuid,nodev,noexec,relatime)
-tmpfs on /dev/shm type tmpfs (rw,nosuid,nodev,inode64)
+tmpfs on /dev/shm type tmpfs (rw,nosuid,nodev,noexec,inode64)
 tmpfs on /run/lock type tmpfs (rw,nosuid,nodev,noexec,relatime,size=5120k,inode64)
 cgroup2 on /sys/fs/cgroup type cgroup2 (rw,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot)
 pstore on /sys/fs/pstore type pstore (rw,nosuid,nodev,noexec,relatime)
@@ -120,7 +134,7 @@ def _table(user, pseudo: bool = False):
                 out.append((src, tgt.format(uid=u), t, size, 0, size, o))
             continue
         avail = size - used
-        if tgt == "/":
+        if bind_base(tgt) == "/":
             used = root_used_k(now)
             avail = size - used - ROOT_RESERVED_K
         elif tgt == "/srv/backup":
@@ -144,7 +158,7 @@ def _table(user, pseudo: bool = False):
 
 
 # per-mount identity shared by df -i, stat -f, stat %d/%D/%m and mountpoint (round 8)
-INODES = {"/": (3268608, 97412), "/srv/backup": (122093568, 41873), "/boot/efi": (0, 0), "/run": (101369, 812),
+INODES = {"/": (3268608, 97412), "/srv/backup": (122101760, 41873), "/boot/efi": (0, 0), "/run": (101369, 812),
           "/dev": (498889, 452), "/run/lock": (101369, 3), "/dev/shm": (506840, 1)}
 DEVNO = {"/": (8, 1), "/srv/backup": (8, 17), "/boot/efi": (8, 15), "/dev": (0, 5), "/run": (0, 24), "/dev/shm": (0, 25),
          "/run/lock": (0, 26), "/proc": (0, 22), "/sys": (0, 21), "/dev/pts": (0, 23), "/run/user": (0, 41)}
@@ -173,12 +187,14 @@ def _srv_usage():
 
 
 def devno(target: str):
+    target = bind_base(target)
     if target.startswith("/run/user/"):
         return DEVNO["/run/user"]
     return DEVNO.get(target, (0, 30))
 
 
 def inodes(target: str, fstype: str, size_k: int):
+    target = bind_base(target)
     if target == "/srv/backup":
         u = _srv_usage()
         if u:
@@ -199,7 +215,7 @@ def statfs(path: str, user=None, host: str = "") -> dict:
     ino, iu = inodes(tgt, t, size)
     name, magic = FSTYPE.get(t, (t, 0))
     import hashlib
-    fsid = hashlib.md5(f"fsid:{host}:{tgt}".encode()).hexdigest()[:16] if t in ("ext4", "vfat") else "0" * 16
+    fsid = hashlib.md5(f"fsid:{host}:{bind_base(tgt)}".encode()).hexdigest()[:16] if t in ("ext4", "vfat") else "0" * 16
     k = 1024 // bs if bs < 1024 else 1
     div = bs // 1024 if bs >= 1024 else 1
     return {"target": tgt, "type": name, "magic": magic, "bsize": bs, "blocks": size * k // div,
@@ -599,7 +615,7 @@ class Command_df(HoneyPotCommand):
                 if not show_all:
                     if r[2] in PSEUDO_TYPES or r[3] == 0 and r[2] not in ("tmpfs", "devtmpfs"):
                         continue
-                    if r[1] in seen:
+                    if r[1] in seen or r[1] in BIND:  # GNU df: duplicates of one device -> the real mount
                         continue
                 seen.add(r[1])
                 sel.append((r, "-"))
@@ -714,7 +730,7 @@ class Command_mount(HoneyPotCommand):
         txt = VIRT.format(o_dev=rows["/dev"][6], o_run=rows["/run"][6], o_root=rows["/"][6])
         only = self.args[1] if self.args[:1] == ["-t"] and len(self.args) > 1 else None
         extra = []
-        for tgt in ("/boot/efi", "/srv/backup"):
+        for tgt in REAL_MOUNTS:
             r = rows[tgt]
             extra.append(f"{r[0]} on {tgt} type {r[2]} ({r[6]}{',errors=remount-ro' if r[2] == 'ext4' and 'errors' not in r[6] else ''})\n")
         for t, ru in rows.items():  # round 10: one per user logged in now, in login order

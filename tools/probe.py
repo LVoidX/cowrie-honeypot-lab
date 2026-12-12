@@ -6,13 +6,13 @@ import paramiko
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\r")
 # --host H / --port P (anywhere before the commands): target a local lab copy, e.g. --port 2210 (= lab 1 on 127.0.0.1).
 # Default = the live honeypot.
-args, host, port = sys.argv[1:], "203.0.113.10", 22
+args, host, port = sys.argv[1:], "192.0.2.10", 22
 while args[:1] and args[0] in ("--host", "--port"):
     if args[0] == "--host":
         host = args[1]
     else:
         port = int(args[1])
-        if host == "203.0.113.10":
+        if host == "192.0.2.10":
             host = "127.0.0.1"  # --port alone = a lab instance on this PC
     args = args[2:]
 cmds = open(args[1]).read().splitlines() if args[:1] == ["-f"] else args

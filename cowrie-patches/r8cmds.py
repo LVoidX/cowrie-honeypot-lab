@@ -155,13 +155,20 @@ class Command_unset(SB.Base):
                 try:
                     idx = int(key)
                 except ValueError:
-                    idx = 0
+                    try:  # r14: unset 'a[i]' / 'a[n-1]' -- the subscript is arithmetic
+                        from cowrie.shell import hh_r9 as _r9
+                        idx = int(_r9.evaluate(key, sh.get_variable)) if key.strip() else 0
+                    except Exception:
+                        idx = 0
                 if items is None:
                     if raw is not None and idx == 0:
                         sh.environ.pop(base, None)
                     continue
+                if idx < 0:  # r14: a[-1] counts from the highest index
+                    idx += len(items)
                 if 0 <= idx < len(items):
-                    items = items[:idx] + items[idx + 1:]
+                    items = list(items)
+                    items[idx] = HH.HOLE  # r14: bash keeps the other indexes (sparse array)
                     sh.environ[base] = HH.arr_encode(items)
                 continue
             if not _IDENT.match(name):
@@ -1894,16 +1901,16 @@ def _imds_data(cmd) -> dict:
         if ln.strip() and not ln.lstrip().startswith("#"):
             key = ln.strip()
             break
-    ip = str(getattr(cmd.protocol, "kippoIP", "") or "10.0.3.158")
+    ip = str(getattr(cmd.protocol, "kippoIP", "") or "10.0.3.81")
     ck = (host, iid, key, ip)
     if _IMDS_CACHE.get("k") == ck:
         return _IMDS_CACHE["v"]
     created = _dt.datetime(2025, 3, 17, 9, 38, 52, 417000, tzinfo=_dt.timezone.utc)
     ad = "".join(c for c in _imds_b32("ad", host, 12) if c.isalpha())[:4].capitalize() or "Qhzs"
     mac = "02:00:17:" + ":".join(_hl.md5(("mac" + host).encode()).hexdigest()[i:i + 2] for i in (0, 2, 4))
-    ip = str(getattr(cmd.protocol, "kippoIP", "") or "10.0.3.158")
+    ip = str(getattr(cmd.protocol, "kippoIP", "") or "10.0.3.81")
     if not ip.startswith("10.0.3."):
-        ip = "10.0.3.158"
+        ip = "10.0.3.81"
     inst = {
         "agentConfig": {"allPluginsDisabled": False, "managementDisabled": False, "monitoringDisabled": False},
         "availabilityDomain": f"{ad}:eu-amsterdam-1-AD-1",
@@ -3166,13 +3173,13 @@ class Command_find(_SX.Base):
 
     def ev(self, e, disp, real, n, depth, start):
         k = e[0]
-        if k == "and":
-            return self.ev(e[1], disp, real, n, depth, start) and self.ev(e[2], disp, real, n, depth, start)
+        if k == "and":  # r13: -quit stops at once, nothing after it runs (`-quit -print` prints nothing)
+            return self.ev(e[1], disp, real, n, depth, start) and not self.quit and self.ev(e[2], disp, real, n, depth, start)
         if k == "or":
-            return self.ev(e[1], disp, real, n, depth, start) or self.ev(e[2], disp, real, n, depth, start)
+            return (self.ev(e[1], disp, real, n, depth, start) or (not self.quit and self.ev(e[2], disp, real, n, depth, start)))
         if k == "comma":
             self.ev(e[1], disp, real, n, depth, start)
-            return self.ev(e[2], disp, real, n, depth, start)
+            return False if self.quit else self.ev(e[2], disp, real, n, depth, start)
         if k == "not":
             return not self.ev(e[1], disp, real, n, depth, start)
         if k == "true":
@@ -3828,6 +3835,15 @@ class Command_ldso(_BS.B):
             self.exit_code = 127
             return
         real = self.real(p, "e") or p
+        try:  # r13: the loader mmap()s the file PROT_EXEC -> EPERM on a noexec mount
+            from cowrie.commands import r13_noexec as _NX
+            if _NX.noexec_file(self.protocol.fs, p):
+                self.errorWrite(f"{prog}: error while loading shared libraries: {prog}: "
+                                "failed to map segment from shared object\n")
+                self.exit_code = 127
+                return
+        except ImportError:
+            pass
         if mode == "list":
             self.write("\n".join(ldd_lines(posixpath.basename(real))) + "\n")
             return

@@ -666,7 +666,7 @@ class Command_declare(Base):
                 items = v[3:].split("") if len(v) > 3 else []
                 fl.add("a")
                 res[k] = ("".join(c for c in ATTR_ORDER if c in fl),
-                          "(" + " ".join(f"[{i}]={_dq(x)}" for i, x in enumerate(items)) + ")", True)
+                          "(" + " ".join(f"[{i}]={_dq(x)}" for i, x in enumerate(items) if x != "\x1e\x1dU") + ")", True)
                 continue
             res[k] = ("".join(c for c in ATTR_ORDER if c in fl), v, False)
         for k, fl in attrs.items():

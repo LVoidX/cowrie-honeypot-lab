@@ -64,7 +64,7 @@ def _hostname(proto=None) -> str:
 
 
 def _own_ip(proto=None) -> str:
-    return str(getattr(proto, "kippoIP", None) or "10.0.3.158")
+    return str(getattr(proto, "kippoIP", None) or "10.0.3.81")
 
 
 def local_addr(host: str, proto=None):

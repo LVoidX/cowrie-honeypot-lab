@@ -1736,7 +1736,7 @@ class Command_netstat(B):
                 continue
             v6 = addr.startswith("[")
             pname = SX.SERVICES.get(port, str(port)) if not num else str(port)
-            a = ("::" if v6 else ("0.0.0.0" if addr == "0.0.0.0" else (getattr(self.protocol, "kippoIP", "10.0.3.158"))))
+            a = ("::" if v6 else ("0.0.0.0" if addr == "0.0.0.0" else (getattr(self.protocol, "kippoIP", "10.0.3.81"))))
             local = f"{':::' if v6 and num else ('[::]:' if v6 else a + ':')}{pname}" if v6 else f"{a}:{pname}"
             if v6:
                 local = f":::{pname}" if num else f"[::]:{pname}"
@@ -1746,7 +1746,7 @@ class Command_netstat(B):
             rows.append(f"{proto + ('6' if v6 else ''):<5} {rq:>6} {sq if proto == 'udp' else 0:>6} {local:<23} {foreign:<23} {state:<11}{(' ' + ptxt) if prog else ''}\n")
         if tcp and not listen:
             try:
-                me, cip, cport = getattr(self.protocol, "kippoIP", "10.0.3.158"), self.protocol.realClientIP, self.protocol.realClientPort
+                me, cip, cport = getattr(self.protocol, "kippoIP", "10.0.3.81"), self.protocol.realClientIP, self.protocol.realClientPort
                 rows.append(f"{'tcp':<5} {0:>6} {36:>6} {me + (':22' if num else ':ssh'):<23} {cip + ':' + str(cport):<23} {'ESTABLISHED':<11}"
                             f"{(' ' + ('-' if not self.is_root else '32012/sshd: ' + self.username)) if prog else ''}\n")
             except Exception:
@@ -1997,7 +1997,7 @@ if _NC is not None:
             import ipaddress
             try:
                 a = ipaddress.ip_address(host)
-                own = getattr(self.protocol, "kippoIP", None) or "10.0.3.158"
+                own = getattr(self.protocol, "kippoIP", None) or "10.0.3.81"
                 if a.is_loopback or str(a) in (own, "0.0.0.0"):
                     return str(a)
                 return None
@@ -2014,10 +2014,18 @@ if _NC is not None:
                 a = ipaddress.ip_address(host)
             except ValueError:
                 a = None
-            if a is not None and (a.is_private or a.is_reserved or a.is_link_local) and str(a) != "169.254.169.254":
+            drop = a is not None and (a.is_private or a.is_reserved or a.is_link_local) and str(a) != "169.254.169.254"
+            if not drop:
+                try:  # r13: the security list only passes TCP 80/443 to the internet (curl/wget/ssh agree)
+                    from cowrie.commands.r13_egress import dropped
+                    drop = dropped(self, host, port) is True
+                except Exception:
+                    drop = False
+            if drop:
                 # the egress security list drops it: SYN retries until connect() gives up (or -w)
                 w = o.get("-w")
-                secs = float(w) if w and w.isdigit() else random.uniform(127.0, 131.5)
+                self.nc_w = bool(w and w.isdigit() and int(w) > 0)
+                secs = float(w) if self.nc_w and float(w) < 127.0 else random.uniform(127.0, 131.5)
                 self._to = self.callLater(secs, self._timeout, host, port)
                 return
             return super().start()
@@ -2026,7 +2034,10 @@ if _NC is not None:
             if self.exited:
                 return
             if self.nc_v or not self.nc_z:
-                self.errorWrite(f"nc: connect to {host} port {port} (tcp) failed: Connection timed out\n")
+                if getattr(self, "nc_w", False):
+                    self.errorWrite(f"nc: connect to {host} port {port} (tcp) timed out: Operation now in progress\n")
+                else:
+                    self.errorWrite(f"nc: connect to {host} port {port} (tcp) failed: Connection timed out\n")
             self.exit(1)
 
         def _session(self, port):

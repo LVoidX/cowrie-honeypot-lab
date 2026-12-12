@@ -16,8 +16,27 @@ AMARK = "\x1e\x1fA"  # value prefix of an indexed array kept in shell.environ
 
 
 # ------------------------------------------------------------------ arrays
+HOLE = "\x1e\x1dU"  # r14: an unset element of a sparse indexed array (bash keeps the other indexes)
+
+
 def arr_encode(items) -> str:
+    items = list(items)
+    while items and items[-1] == HOLE:
+        items.pop()
     return AMARK + "\x1f".join(items)
+
+
+def arr_full(value) -> list:
+    """r14: every slot of an indexed array, holes included (a plain string is element 0)."""
+    if value is None:
+        return []
+    a = arr_decode(value)
+    return list(a) if a is not None else [value]
+
+
+def arr_pairs(value) -> list:
+    """r14: (index, value) of the set elements, in index order."""
+    return [(i, v) for i, v in enumerate(arr_full(value)) if v != HOLE]
 
 
 def arr_decode(value):
@@ -35,7 +54,7 @@ def arr_first(value: str) -> str:
     a = arr_decode(value)
     if a is None:
         return value
-    return a[0] if a else ""
+    return a[0] if a and a[0] != HOLE else ""
 
 
 def arr_items(value):
@@ -45,7 +64,7 @@ def arr_items(value):
     if h is not None:
         return [h[k] for k in h_order(h)]
     a = arr_decode(value)
-    return [value] if a is None else a
+    return [value] if a is None else [x for x in a if x != HOLE]
 
 
 # round 9: associative arrays (declare -A): HMARK + "key\x1dvalue" entries joined by \x1f, insertion order kept;
@@ -122,7 +141,7 @@ def k_to_indexed(pairs: dict, shell=None, base=None):
         if idx < 0:
             idx = 0
         while len(items) <= idx:
-            items.append("")
+            items.append(HOLE)
         items[idx] = v
         nxt = idx + 1
     return items
@@ -407,7 +426,7 @@ def brace_words(word):
 
 # ------------------------------------------------------------------ word expansion helpers (async, use the parser)
 def _glob_escape(s: str) -> str:
-    return "".join("[" + c + "]" if c in "*?[" else c for c in s)
+    return "".join("[" + c + "]" if c in "*?[(" else c for c in s)  # r14: "(" too (no extglob from quoted text)
 
 
 def _scan_dollar(text: str, i: int) -> int:
@@ -565,11 +584,12 @@ def _get(bp, name, sub):
         idx = _arith(bp, key)
     except Exception:
         idx = 0
+    full = arr_full(raw)  # r14: sparse arrays keep their indexes
     if idx < 0:
-        idx += len(items)
-    if raw is None or idx < 0 or idx >= len(items):
+        idx += len(full)
+    if raw is None or idx < 0 or idx >= len(full) or full[idx] == HOLE:
         return None, False, []
-    return items[idx], False, [items[idx]]
+    return full[idx], False, [full[idx]]
 
 
 def _rm_prefix(v, pat, longest):
@@ -682,7 +702,7 @@ async def param(bp, body: str):
             _h = h_decode(raw)
             if _h is not None:  # round 9: associative keys
                 return " ".join(h_order(_h))
-            return " ".join(str(i) for i in range(len(arr_items(raw)))) if raw is not None else ""
+            return " ".join(str(i) for i, _v in arr_pairs(raw)) if raw is not None else ""
         indirect = True
         body = rest
     m = _NAME.match(body)
@@ -830,6 +850,15 @@ def at_items(bp, body: str):
     if m:
         raw = _raw(bp, m.group(1))
         return arr_items(raw) if raw is not None else []
+    m = re.fullmatch(r"!([A-Za-z_][A-Za-z0-9_]*)\[@\]", body)  # r14: "${!a[@]}" = one field per index
+    if m:
+        raw = _raw(bp, m.group(1))
+        if raw is None:
+            return []
+        _h = h_decode(raw)
+        if _h is not None:
+            return list(h_order(_h))
+        return [str(i) for i, _v in arr_pairs(raw)]
     return None
 
 
@@ -973,21 +1002,24 @@ def _split_assign_raw(piece: str, environ: dict, shell=None):
         d[key] = (d.get(key, "") + val) if plus else val
         return name, h_encode(d)
     if kv is not None:
-        base = arr_items(old) if (plus and old is not None) else None
+        base = arr_full(old) if (plus and old is not None) else None
         return name, arr_encode(k_to_indexed(kv, shell, base))
     if sub is None:
         if not plus:
             return name, val
         if arr_decode(val) is not None:
-            return name, arr_encode(arr_items(old) + arr_items(val))
+            base = arr_full(old)  # r14: a+=(x) goes after the highest index
+            while base and base[-1] == HOLE:
+                base.pop()
+            return name, arr_encode(base + arr_items(val))
         oa = arr_decode(old) if old is not None else None
         if oa is not None:
             oa = list(oa) or [""]
-            oa[0] = oa[0] + val
+            oa[0] = ("" if oa[0] == HOLE else oa[0]) + val
             return name, arr_encode(oa)
         return name, (old or "") + val
     key = sub[1:-1]
-    items = list(arr_items(old)) if old is not None else []
+    items = arr_full(old)  # r14: holes stay holes
     try:
         from cowrie.shell import arithmetic
         idx = int(arithmetic.evaluate(key, (shell.get_variable if shell else environ.get))) if key.strip() else 0
@@ -998,8 +1030,8 @@ def _split_assign_raw(piece: str, environ: dict, shell=None):
     if idx < 0:
         idx = 0
     while len(items) <= idx:
-        items.append("")
-    items[idx] = (items[idx] + val) if plus else val
+        items.append(HOLE)
+    items[idx] = (("" if items[idx] == HOLE else items[idx]) + val) if plus else val
     return name, arr_encode(items)
 
 
@@ -1047,6 +1079,18 @@ def _db_tokens(inner: str):
                 continue
             elif ch == "$" and j + 1 < n and inner[j + 1] in "({":
                 j = _scan_dollar(inner, j)
+                continue
+            elif not regex_next and ch in "?*+@!" and j + 1 < n and inner[j + 1] == "(":
+                k, d2 = j + 1, 0  # r14: extglob group @(a|b) is part of the word
+                while k < n:
+                    if inner[k] == "(":
+                        d2 += 1
+                    elif inner[k] == ")":
+                        d2 -= 1
+                        if d2 == 0:
+                            break
+                    k += 1
+                j = k + 1
                 continue
             elif regex_next and ch == "(":
                 depth += 1

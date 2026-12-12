@@ -1365,7 +1365,7 @@ _PS_COLS: dict = {
     "s": ("S", 1, "L", lambda p, c: p["stat"][0]),
     "start": ("START", 5, "L", lambda p, c: _start_str(p["start"], c["now"])),
     "stime": ("STIME", 5, "L", lambda p, c: _start_str(p["start"], c["now"])),
-    "lstart": ("STARTED", 24, "L", lambda p, c: _last_date(p["start"], True)),
+    "lstart": ("STARTED", 24, "R", lambda p, c: _last_date(p["start"], True)),
     "time": ("TIME", 8, "R", lambda p, c: _hms(p["time"])),
     "bsdtime": ("TIME", 6, "R", lambda p, c: _bsdtime(p["time"])),
     "etime": ("ELAPSED", 11, "R", lambda p, c: _etime(c["now"] - p["start"])),
@@ -1395,7 +1395,7 @@ _PS_USAGE = ("Usage:\n ps [options]\n\n Try 'ps --help <simple|list|output|threa
 _SORT_KEYS = {
     "pid": "pid", "ppid": "ppid", "pgid": "pgid", "sid": "sid", "%cpu": "cpu", "pcpu": "cpu", "cp": "cpu", "cpu": "cpu",
     "%mem": "mem", "pmem": "mem", "mem": "mem", "vsz": "vsz", "vsize": "vsz", "rss": "rss", "rsz": "rss", "sz": "vsz",
-    "start": "start", "start_time": "start", "stime": "start", "time": "time", "cputime": "time", "user": "user",
+    "start": "start", "start_time": "start", "stime": "start", "lstart": "start", "bsdstart": "start", "time": "time", "cputime": "time", "user": "user",
     "euser": "user", "uid": "uid", "euid": "uid", "comm": "comm", "ucmd": "comm", "cmd": "args", "args": "args",
     "command": "args", "tty": "tty", "tt": "tty", "stat": "stat", "state": "stat", "s": "stat", "ni": "ni", "nice": "ni",
     "pri": "ni", "priority": "ni",
@@ -1626,9 +1626,14 @@ class Command_ps(HoneyPotCommand):
                 base = (["pid", "tty", "stat", "bsdtime", "args"] if (bsd_a or bsd_x or forest) and not unix_fmt else ["pid", "tty", "time", "cmd"])
                 o_cols = base
                 o_cols = o_cols[:1] + o_extra + o_cols[1:]
+            cwid: dict = {}
             for spec in o_cols:
                 k, eq, h = spec.partition("=")
                 k = k.lower()
+                _km = re.fullmatch(r"(.+):(\d+)", k)  # r14: procps "user:12" = column width
+                if _km:
+                    k = _km.group(1)
+                    cwid[len(keys)] = int(_km.group(2))
                 k = _PS_ALIAS.get(k, k)
                 if k == "user" and False:
                     pass
@@ -1639,6 +1644,7 @@ class Command_ps(HoneyPotCommand):
                 if eq:
                     heads[len(keys) - 1] = h
             cols = [(k, heads.get(n)) for n, k in enumerate(keys)]
+            self._cwid = cwid
         else:
             if bsd_fmt == "u":
                 ks = ["user", "pid", "%cpu", "%mem", "vsz", "rss", "tty", "stat", "start", "bsdtime", "args"]
@@ -1754,10 +1760,17 @@ class Command_ps(HoneyPotCommand):
 
         # ------- render
         specs = []
-        for k, h in cols:
+        cwid = getattr(self, "_cwid", {}) or {}
+        for ci, (k, h) in enumerate(cols):
             hd, w, al, fn = _PS_COLS[k]
             if h is not None:
                 hd = h
+            if ci in cwid:
+                w = cwid[ci]
+                if k in ("user", "euser", "ruser", "uidname", "group", "egroup", "rgroup") and ci != len(cols) - 1:
+                    fn = (lambda f, W: (lambda p, c: (lambda v: v if len(v) <= W else v[:W - 1] + "+")(f(p, c))))(fn, w)
+                specs.append((hd, w, al, fn))
+                continue
             specs.append((hd, max(w, len(h)) if h else w, al, fn))
         lines = []
         if headers and not (o_cols is not None and all(h == "" for _k, h in cols if h is not None) and all(h is not None for _k, h in cols)):
@@ -1797,7 +1810,7 @@ def _day_start(y: int, m: int, d: int, hh: int, mm: int, ss: int = 0) -> float:
     return time.mktime((y, m, d, hh, mm, ss, 0, 0, -1))
 
 
-ADMIN_HOSTS = ["10.0.3.14", "10.0.3.14", "10.0.3.14", "10.0.3.22", "10.9.0.6", "10.9.0.6"]
+ADMIN_HOSTS = ["10.0.3.14"] * 6  # r15 (audit #16): admins come in through bastion-01 only (/etc/hosts); 10.0.3.22 / 10.9.0.6 were unexplained
 
 
 def _history(boot: float, cutoff: float) -> list:
