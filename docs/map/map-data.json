@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-20",
+ "updated": "2026-12-21",
  "period": {
   "from": "2026-12-13",
   "to": "2026-12-19",
@@ -2314,43 +2314,43 @@
   "top": [
    {
     "password": "12345",
-    "count": 8252
+    "count": 4949
    },
    {
     "password": "sp-admin",
-    "count": 4661
-   },
-   {
-    "password": "1234",
-    "count": 2687
-   },
-   {
-    "password": "admin",
-    "count": 2391
+    "count": 3205
    },
    {
     "password": "xc3511",
-    "count": 2363
+    "count": 2169
+   },
+   {
+    "password": "admin",
+    "count": 2062
+   },
+   {
+    "password": "1234",
+    "count": 2002
    },
    {
     "password": "888888",
-    "count": 2046
+    "count": 1737
    },
    {
     "password": "",
-    "count": 2004
+    "count": 1439
    },
    {
     "password": "vizxv",
-    "count": 1219
+    "count": 1003
    },
    {
     "password": "password",
-    "count": 1146
+    "count": 850
    },
    {
-    "password": "12345678",
-    "count": 919
+    "password": "samsung",
+    "count": 765
    }
   ]
  },
