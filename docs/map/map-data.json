@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-25",
+ "updated": "2026-12-26",
  "period": {
   "from": "2026-12-18",
   "to": "2026-12-24",
@@ -2566,7 +2566,7 @@
   "top": [
    {
     "password": "1234",
-    "count": 5674
+    "count": 5692
    },
    {
     "password": "888888",
@@ -2574,23 +2574,23 @@
    },
    {
     "password": "12345",
-    "count": 4238
+    "count": 4240
    },
    {
     "password": "admin",
-    "count": 3220
+    "count": 3230
    },
    {
     "password": "",
-    "count": 2586
+    "count": 2591
    },
    {
     "password": "Zte521",
-    "count": 2401
+    "count": 2402
    },
    {
     "password": "password",
-    "count": 1984
+    "count": 1986
    },
    {
     "password": "vizxv",
@@ -2598,11 +2598,11 @@
    },
    {
     "password": "12345678",
-    "count": 1358
+    "count": 1361
    },
    {
     "password": "xc3511",
-    "count": 1334
+    "count": 1336
    }
   ]
  },
